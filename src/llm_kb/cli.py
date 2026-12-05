@@ -13,6 +13,7 @@ import anyio
 from fastmcp.exceptions import ToolError
 
 from llm_kb import __version__
+from llm_kb.auth import local_url
 from llm_kb.config import (
     MachineConfig,
     load_kb_config,
@@ -24,7 +25,7 @@ from llm_kb.index import Index, index_lock
 from llm_kb.launchd import AGENTS_DIR, LOG_DIR, install, status, uninstall
 from llm_kb.mode import DESKTOP_CONFIG, default_exe, run_command, set_mode
 from llm_kb.read import read_lines
-from llm_kb.serve import fetch_status, local_url, run_serve
+from llm_kb.serve import fetch_status, run_serve
 from llm_kb.service import KbService
 from llm_kb.snapshot import export_snapshot, import_snapshot
 from llm_kb.stdio_front import build_front, call_serve
@@ -116,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
                 _print_search(served, args.json)
                 return 0
         if args.cmd == "status" and not args.fix:
-            info = fetch_status(local_url(cfg), verify=args.verify)
+            info = fetch_status(cfg, verify=args.verify)
             if info is not None:
                 return _print_status(info | {"serve": local_url(cfg)}, args.json)
         if args.cmd == "snapshot" and args.action == "export":
@@ -176,7 +177,7 @@ def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:
         ]
     if action == "uninstall":
         return [uninstall(agents_dir=AGENTS_DIR, run=mode_runner)]
-    return status(url=local_url(cfg), agents_dir=AGENTS_DIR, run=mode_runner)
+    return status(cfg, agents_dir=AGENTS_DIR, run=mode_runner)
 
 
 def _search_args(args: argparse.Namespace) -> dict[str, Any]:

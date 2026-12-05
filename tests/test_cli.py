@@ -7,6 +7,7 @@ import pytest
 from conftest import DownEmbedder, MakeKb, running
 
 from llm_kb import cli
+from llm_kb.auth import ensure_token
 from llm_kb.config import KbConfig, MachineConfig
 from llm_kb.index import Index
 from llm_kb.serve import build_app
@@ -250,7 +251,7 @@ def serving(setup: tuple[Path, MachineConfig, DownEmbedder], tmp_path: Path) -> 
     root, cfg, embedder = setup
     service = KbService(cfg, Index.open(cfg, embedder=embedder))
     service.reconcile()
-    with running(build_app(service)) as url:
+    with running(build_app(service, token=ensure_token(cfg))) as url:
         port = url.rsplit(":", 1)[1]
         Path(os.environ["LLM_KB_CONFIG"]).write_text(
             f'kb_root = "{root}"\nindex_dir = "{cfg.index_dir}"\n[local]\nport = {port}\n'

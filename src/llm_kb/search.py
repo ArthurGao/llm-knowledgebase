@@ -66,6 +66,7 @@ class Searcher:
         k = max(1, min(k or self.settings.default_k, MAX_K))
         own = boost.name if boost and boost.search_scope == "own" and not project else None
         fetch = MAX_K if boost else k  # room to reorder or drop before cutting to k
+        boosted = boost.name if boost else None
         # One set of filters: sent to the index as `where`, applied to grepped files via classify.
         filters: dict[str, Any] = {
             key: value
@@ -84,14 +85,15 @@ class Searcher:
             )
 
         def finish(level: Literal["hybrid", "bm25", "grep"], hits: list[SearchHit]) -> SearchResult:
-            if boost is not None:  # stable: keeps relevance order inside each group
-                hits = sorted(
-                    hits, key=lambda h: classify(h.path, self.kb_cfg).project != boost.name
-                )
             return SearchResult(level=level, hits=hits[:k])
 
+        def grep_result() -> SearchResult:
+            return finish(
+                "grep", boost_ranked(self._grep_all(query, fetch, allowed), boosted, self.kb_cfg)
+            )
+
         if self.settings.backend == "grep":
-            return finish("grep", self._grep_all(query, fetch, allowed))
+            return grep_result()
         mode: Literal["hybrid", "bm25"] = self.settings.backend
         if mode == "hybrid" and time.monotonic() < self._embedder_down_until:
             mode = "bm25"
@@ -103,7 +105,7 @@ class Searcher:
                 mode = "bm25"
                 raw = self.index.search(query, k=fetch, mode=mode, where=where)
         except (IndexUnavailable, OSError):
-            return finish("grep", self._grep_all(query, fetch, allowed))
+            return grep_result()
 
         pending = {s.path for s in self.state.pending()}
         texts: dict[str, str | None] = {}  # one read and hash per file, however many chunks hit
@@ -125,7 +127,11 @@ class Searcher:
             self.settings.snippet_chars,
             fresh=False,
         )
-        merged = [h for pair in zip_longest(indexed, fresh) for h in pair if h is not None]
+        # scores of the two lists are on different scales: weight each list, then interleave
+        pairs = zip_longest(
+            boost_ranked(indexed, boosted, self.kb_cfg), boost_ranked(fresh, boosted, self.kb_cfg)
+        )
+        merged = [h for pair in pairs for h in pair if h is not None]
         return finish(mode, merged)
 
     def _grep_all(self, query: str, k: int, allowed: Callable[[str], bool]) -> list[SearchHit]:
@@ -162,3 +168,18 @@ class Searcher:
             fresh=True,
             source="index",
         )
+
+
+PROJECT_BOOST = 1.2  # the caller's project wins near-ties, never over a clearly better hit
+
+
+def boost_ranked(hits: list[SearchHit], project: str | None, kb_cfg: KbConfig) -> list[SearchHit]:
+    """Hits of one result list (one score scale) reordered with the caller's project weighted."""
+    if project is None:
+        return hits
+
+    def weighted(h: SearchHit) -> float:
+        own = classify(h.path, kb_cfg).project == project
+        return h.score * PROJECT_BOOST if own else h.score
+
+    return sorted(hits, key=weighted, reverse=True)

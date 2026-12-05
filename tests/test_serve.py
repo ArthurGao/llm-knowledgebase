@@ -7,12 +7,15 @@ import pytest
 from conftest import DownEmbedder, MakeKb, running, wait_until
 from fastmcp import Client
 
+from llm_kb.auth import local_url, proof
 from llm_kb.config import MachineConfig
 from llm_kb.index import Index
-from llm_kb.serve import build_app, local_url, run_serve, start_workers, uvicorn_config
+from llm_kb.serve import build_app, run_serve, start_workers, uvicorn_config
 from llm_kb.service import KbService
 
 MachineCfg = Callable[..., MachineConfig]
+TOKEN = "t" * 64
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
 FILES = {"global/ports.md": "# Machine\n\n## Ports\n\nThe local listener uses 8770.\n"}
 
 
@@ -26,7 +29,7 @@ def service(make_kb: MakeKb, machine_config: MachineCfg, embedder: DownEmbedder)
 
 
 def test_listener_rejects_origin_and_foreign_host(service: KbService) -> None:
-    with running(build_app(service)) as url:
+    with running(build_app(service, token=TOKEN)) as url:
         evil_origin = httpx.post(f"{url}/mcp", headers={"Origin": "https://evil.example"})
         assert evil_origin.status_code == 403
         local_origin = httpx.get(f"{url}/health", headers={"Origin": "http://127.0.0.1"})
@@ -40,16 +43,16 @@ def test_listener_rejects_origin_and_foreign_host(service: KbService) -> None:
 
 @pytest.mark.anyio
 async def test_serve_answers_kb_search_over_http(service: KbService) -> None:
-    with running(build_app(service)) as url:
-        async with Client(f"{url}/mcp") as client:
+    with running(build_app(service, token=TOKEN)) as url:
+        async with Client(f"{url}/mcp", auth=TOKEN) as client:
             result = await client.call_tool("kb_search", {"query": "listener 8770"})
     assert result.data["hits"][0]["path"] == "global/ports.md"
 
 
 def test_status_route_with_verify(service: KbService) -> None:
-    with running(build_app(service)) as url:
-        plain = httpx.get(f"{url}/status").json()
-        checked = httpx.get(f"{url}/status", params={"verify": "1"}).json()
+    with running(build_app(service, token=TOKEN)) as url:
+        plain = httpx.get(f"{url}/status", headers=AUTH).json()
+        checked = httpx.get(f"{url}/status", params={"verify": "1"}, headers=AUTH).json()
     assert plain["indexed"] == 1 and "verify" not in plain
     assert checked["verify"]["ok"] is True
 
@@ -71,7 +74,7 @@ def test_serve_refuses_when_index_busy(
 
 
 def test_serve_binds_loopback_only(service: KbService, tmp_path: Path) -> None:
-    config = uvicorn_config(build_app(service), service.cfg)
+    config = uvicorn_config(build_app(service, token=TOKEN), service.cfg)
     assert (config.host, config.port) == ("127.0.0.1", 8770)
     assert local_url(service.cfg) == "http://127.0.0.1:8770"
 
@@ -101,11 +104,11 @@ def test_slow_status_does_not_block_other_requests(
         return real_status(verify=False)
 
     monkeypatch.setattr(service, "status", slow_status)
-    with running(build_app(service)) as url:
+    with running(build_app(service, token=TOKEN)) as url:
         slow = threading.Thread(
             target=httpx.get,
             args=(f"{url}/status",),
-            kwargs={"params": {"verify": "1"}, "timeout": 10},
+            kwargs={"params": {"verify": "1"}, "headers": AUTH, "timeout": 10},
         )
         slow.start()
         time.sleep(0.2)
@@ -156,3 +159,17 @@ def test_stopping_workers_interrupts_a_long_reconcile(
     stop()
     assert time.monotonic() - started < 3  # launchd kills after 20 s; a first index takes minutes
     svc.close()
+
+
+def test_mcp_and_status_require_the_token(service: KbService) -> None:
+    with running(build_app(service, token=TOKEN)) as url:
+        assert httpx.post(f"{url}/mcp").status_code == 401
+        wrong = {"Authorization": "Bearer nope"}
+        assert httpx.post(f"{url}/mcp", headers=wrong).status_code == 401
+        assert httpx.get(f"{url}/status").status_code == 401
+        assert httpx.get(f"{url}/status", headers=AUTH).status_code == 200
+        assert httpx.get(f"{url}/health").status_code == 200  # liveness stays open
+        nonce = "ab" * 16
+        answer = httpx.get(f"{url}/auth", params={"nonce": nonce}).json()
+        assert answer == {"proof": proof(TOKEN, nonce)}
+        assert httpx.get(f"{url}/auth", params={"nonce": "x"}).status_code == 400

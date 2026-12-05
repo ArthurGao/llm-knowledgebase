@@ -1,6 +1,6 @@
 """`llm-kb serve`: the one process that holds the index (design §5), listening on loopback only."""
 
-import json
+import hmac
 import sys
 import threading
 from collections.abc import Callable
@@ -14,8 +14,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from llm_kb.auth import NONCE, ensure_token, local_url, proof, verified_token
 from llm_kb.config import MachineConfig
-from llm_kb.errors import IndexBusy
+from llm_kb.errors import IndexBusy, ServeUnavailable
 from llm_kb.index import Index
 from llm_kb.mcp_tools import build_mcp
 from llm_kb.service import KbService
@@ -25,42 +26,38 @@ RECONCILE_S = 300
 LOOPBACK_NAMES = {"127.0.0.1", "localhost"}
 
 
-def local_url(cfg: MachineConfig) -> str:
-    return f"http://127.0.0.1:{cfg.local.port}"
+OPEN_PATHS = {"/health", "/auth"}  # no secret in either answer
 
 
-class LoopbackOnly:
+class Guard:
     """Refuses any request a browser could send (it carries `Origin`) and any Host other than the
-    loopback names: a web page cannot reach the KB through DNS rebinding or a cross-site POST."""
+    loopback names, so a web page cannot reach the KB through DNS rebinding or a cross-site POST;
+    and, outside OPEN_PATHS, any request without the token (other local users)."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
+        self.expected = f"Bearer {token}".encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
-            host = headers.get("host", "")
+            headers = {k.decode("latin-1"): v for k, v in scope["headers"]}
+            host = headers.get("host", b"").decode("latin-1")
             name = host.rsplit(":", 1)[0]  # "[::1]:8770" gives "[::1]": refused
-            reason = None
             if "origin" in headers:
-                reason = "requests from a browser are refused"
+                reason, status = "requests from a browser are refused", 403
             elif name not in LOOPBACK_NAMES:
-                reason = f"host {host!r} is refused: use 127.0.0.1 or localhost"
-            if reason is not None:
-                body = json.dumps({"error": reason}).encode()
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 403,
-                        "headers": [(b"content-type", b"application/json")],
-                    }
-                )
-                await send({"type": "http.response.body", "body": body})
-                return
+                reason, status = f"host {host!r} is refused: use 127.0.0.1", 403
+            elif scope["path"] not in OPEN_PATHS and not hmac.compare_digest(
+                headers.get("authorization", b""), self.expected
+            ):
+                reason, status = "missing or wrong token (see serve.token)", 401
+            else:
+                return await self.app(scope, receive, send)
+            return await JSONResponse({"error": reason}, status_code=status)(scope, receive, send)
         await self.app(scope, receive, send)
 
 
-def build_app(service: KbService) -> LoopbackOnly:
+def build_app(service: KbService, *, token: str) -> Guard:
     mcp = build_mcp(service)
 
     @mcp.custom_route("/health", methods=["GET"])
@@ -71,22 +68,37 @@ def build_app(service: KbService) -> LoopbackOnly:
             {"ok": True, "pending": len(status["pending"]), "embedder": status["embedder"]}
         )
 
+    @mcp.custom_route("/auth", methods=["GET"])
+    async def auth(request: Request) -> JSONResponse:
+        """Proves to a client that this listener holds the token, before it sends the token."""
+        nonce = request.query_params.get("nonce", "")
+        if not NONCE.fullmatch(nonce):
+            return JSONResponse({"error": "nonce: 32-128 hex characters"}, status_code=400)
+        return JSONResponse({"proof": proof(token, nonce)})
+
     @mcp.custom_route("/status", methods=["GET"])
     async def status(request: Request) -> JSONResponse:
         verify = request.query_params.get("verify") == "1"
         return JSONResponse(await anyio.to_thread.run_sync(lambda: service.status(verify=verify)))
 
     app: Starlette = mcp.http_app(path="/mcp", host_origin_protection=True)
-    return LoopbackOnly(app)
+    return Guard(app, token)
 
 
-def fetch_status(url: str, *, verify: bool = False, timeout_s: float = 60) -> dict[str, Any] | None:
-    """A running serve's `/status`, or None when nothing answers there."""
+def fetch_status(
+    cfg: MachineConfig, *, verify: bool = False, timeout_s: float = 60
+) -> dict[str, Any] | None:
+    """A running serve's `/status`, or None when nothing (trustworthy) answers there."""
+    url = local_url(cfg)
     try:
+        token = verified_token(cfg, timeout_s=min(timeout_s, 5))
         resp = httpx.get(
-            f"{url}/status", params={"verify": "1"} if verify else {}, timeout=timeout_s
+            f"{url}/status",
+            params={"verify": "1"} if verify else {},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=timeout_s,
         )
-    except httpx.TransportError:
+    except (ServeUnavailable, httpx.TransportError):
         return None
     if resp.status_code != 200:
         return None
@@ -140,9 +152,10 @@ def run_serve(cfg: MachineConfig) -> int:
         print(f"llm-kb serve: {exc}", file=sys.stderr)
         return 2
     service = KbService(cfg, index)
+    token = ensure_token(cfg)
     stop_workers = start_workers(service)
     try:
-        uvicorn.Server(uvicorn_config(build_app(service), cfg)).run()
+        uvicorn.Server(uvicorn_config(build_app(service, token=token), cfg)).run()
     finally:
         stop_workers()
         service.close()

@@ -97,7 +97,7 @@ llm-kb serve   — the only long-running process; the only one that opens the in
    ├─ sync      file enumeration → hash compare → lite-rag upsert/delete; pending list (§7.3)
    ├─ search    lite-rag hybrid / bm25, project boost, pending-file grep merge, visibility filter
    ├─ write     kb_edit / kb_create / kb_note: checks, atomic write, journal, immediate re-sync
-   ├─ local listener   127.0.0.1:<local_port>  — no auth, full visibility, local policy
+   ├─ local listener   127.0.0.1:<local_port>  — local token, full visibility, local policy
    └─ remote listener  127.0.0.1:<remote_port> — auth required, remote policy; the tunnel points here
    │
    ├── llm-kb mcp --stdio   (spawned per session by local clients; forwards to the local listener;
@@ -111,7 +111,13 @@ tell local from remote. Policy is chosen by the listener a request arrived on, n
 addresses.
 
 Local listener hardening: bind 127.0.0.1 only; reject requests whose `Host` is not a loopback name and
-any request carrying an `Origin` header (blocks DNS-rebinding and browser pages).
+any request carrying an `Origin` header (blocks DNS-rebinding and browser pages). Added 2026-12-05
+(owner, after a security review: any local user can reach 127.0.0.1, and anything can take the port
+first): `serve` creates a random token in `serve.token` beside the index (mode 0600) and refuses
+`/mcp` and `/status` without `Authorization: Bearer <token>`; `/health` and `/auth` stay open. A client
+first asks `/auth?nonce=<random>` and sends the token only when the answer is
+`HMAC-SHA256(token, nonce)`, so a process squatting on the port never receives it; the stdio front then
+answers from the files.
 
 MCP framework: FastMCP (Python), because its OAuth proxy (`GitHubProvider` / `OAuthProxy`) provides DCR,
 PKCE, metadata endpoints, JWT issuing and encrypted client storage (designer's call; verify the current
@@ -299,7 +305,10 @@ All results are compact JSON; sizes are bounded so a call costs hundreds of toke
 
 - Project boost: local stdio clients pass the client's working directory; the server maps it to a
   project (an optional `[[projects]]` table in machine config: project name → repo paths) and ranks
-  that project's hits first. Hosted clients pass `project` explicitly or get no boost.
+  that project's hits first. Hosted clients pass `project` explicitly or get no boost. Settled
+  2026-12-05 (K2 follow-up): the boost multiplies the score of own-project hits by 1.2 inside each
+  result list, so it wins near-ties and never jumps a clearly better global hit (measured: from a
+  lite-rag cwd the Ollama start-up answer had dropped from first to third behind weaker own-project hits).
   Other projects' material stays searchable by default (decided by the owner 2026-12-05: lessons
   travel between projects); a `[[projects]]` entry may set `search_scope = "own"` to limit that
   project's default searches to `global` + itself (an explicit `project=` still reaches any project).
@@ -334,7 +343,7 @@ All results are compact JSON; sizes are bounded so a call costs hundreds of toke
 
 | Mode | Where | Behaviour |
 | --- | --- | --- |
-| none | local listener only | loopback-only, Host/Origin checks (§5) |
+| local token | local listener only | loopback-only, Host/Origin checks, `serve.token` bearer with proof-of-possession (§5) |
 | bearer | remote | constant-time compare of `Authorization: Bearer <token>`; enough for Claude connectors (static header) |
 | oauth | remote | FastMCP OAuth proxy in front of an upstream IdP (GitHub first): DCR, PKCE S256, protected-resource and AS metadata, JWT access tokens, encrypted file storage for clients and tokens; then `allowed_users` check on the upstream identity (ours, tested) |
 
@@ -442,7 +451,6 @@ Each stage closes with tests green, /simplify and a Codex review, as in the othe
 
 ## 17. Left to the builder
 - Debounce intervals, reconcile period, snippet and read caps.
-- How the project boost combines with scores.
 - Secret-scanner patterns (start from a known list; refuse, never redact).
 - Exact `kb_list` output shape.
 

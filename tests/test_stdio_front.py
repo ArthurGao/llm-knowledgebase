@@ -8,7 +8,12 @@ import pytest
 from conftest import DownEmbedder, MakeKb, running
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
+from llm_kb.auth import ensure_token
 from llm_kb.config import LocalSettings, MachineConfig, ProjectSettings
 from llm_kb.index import Index
 from llm_kb.serve import build_app
@@ -38,7 +43,7 @@ def served(
     )
     service = KbService(cfg, Index.open(cfg, embedder=embedder))
     service.reconcile()
-    with running(build_app(service)) as url:
+    with running(build_app(service, token=ensure_token(cfg))) as url:
         port = int(url.rsplit(":", 1)[1])
         yield cfg.model_copy(update={"local": LocalSettings(port=port)}), service
     service.close()
@@ -106,3 +111,26 @@ async def test_cli_mcp_stdio_subprocess(
         result = await client.call_tool("kb_search", {"query": "listener 8770"})
     assert result.data["level"] == "grep"
     assert result.data["hits"][0]["path"] == "global/ports.md"
+
+
+async def test_stdio_never_sends_the_token_to_an_unproven_server(
+    make_kb: MakeKb, machine_config: MachineCfg
+) -> None:
+    """Something else listens on serve's port (another local user, a stale process): it cannot
+    prove it holds the token, so the front answers from the files and never sends the token."""
+    seen: list[str | None] = []
+
+    async def anything(request: Request) -> JSONResponse:
+        seen.append(request.headers.get("authorization"))
+        return JSONResponse({"proof": "0" * 64})
+
+    impostor = Starlette(routes=[Route("/{path:path}", anything, methods=["GET", "POST"])])
+    root = make_kb(dict(FILES), kb_toml=KB_TOML)
+    with running(impostor) as url:
+        cfg = machine_config(root).model_copy(
+            update={"local": LocalSettings(port=int(url.rsplit(":", 1)[1]))}
+        )
+        ensure_token(cfg)
+        data = await _call(cfg, "kb_search", {"query": "listener 8770"})
+    assert data["level"] == "grep" and data["note"] == FILES_ONLY_NOTE
+    assert seen and all(h is None for h in seen)

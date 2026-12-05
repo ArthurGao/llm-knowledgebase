@@ -8,8 +8,9 @@ from conftest import DownEmbedder, MakeKb
 from llm_kb.config import KbConfig, MachineConfig, ProjectSettings, RemotePolicy, ScopeRule
 from llm_kb.errors import InvalidQuery
 from llm_kb.grep import grep_files
+from llm_kb.hits import SearchHit
 from llm_kb.index import EmbedderDown, Index, IndexUnavailable
-from llm_kb.search import Searcher, offsets_to_lines
+from llm_kb.search import Searcher, boost_ranked, offsets_to_lines
 from llm_kb.state import StateDB
 from llm_kb.sync import Syncer
 
@@ -247,3 +248,26 @@ def test_search_explicit_project_overrides_own_scope(env: Env) -> None:
     beta = ProjectSettings(name="beta", paths=[], search_scope="own")
     paths = {h.path for h in env.search("deploy notes", project="alpha", boost=beta).hits}
     assert paths == {"projects/alpha/README.md"}
+
+
+def _hit(path: str, score: float) -> SearchHit:
+    return SearchHit(path, 1, 2, (), "", score, True, "index")
+
+
+def test_boost_weights_scores_instead_of_jumping_the_queue() -> None:
+    cfg = KbConfig(scopes=[ScopeRule(pattern="projects/{project}/**", scope="project")])
+    hits = [
+        _hit("global/machine/local-services.md", 0.0318),  # the real answer
+        _hit("global/ragflow/README.md", 0.0299),
+        _hit("global/llm-evals/providers/ollama.md", 0.0273),
+        _hit("projects/lite-rag/eval-results.md", 0.0229),  # the caller's project, weaker
+        _hit("projects/lite-rag/README.md", 0.0270),
+    ]
+    ranked = [h.path for h in boost_ranked(hits, "lite-rag", cfg)]
+    assert ranked == [
+        "projects/lite-rag/README.md",  # 0.0270 x 1.2 = 0.0324: close enough to win
+        "global/machine/local-services.md",
+        "global/ragflow/README.md",
+        "projects/lite-rag/eval-results.md",  # 0.0229 x 1.2 = 0.0275
+        "global/llm-evals/providers/ollama.md",
+    ]

@@ -12,10 +12,10 @@ import anyio
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 
+from llm_kb.auth import local_url, verified_token
 from llm_kb.config import MachineConfig
 from llm_kb.errors import ServeUnavailable
 from llm_kb.mcp_tools import build_mcp
-from llm_kb.serve import local_url
 from llm_kb.service import KbService
 
 CALL_TIMEOUT_S = 60  # a search re-embeds nothing, but serve may be busy indexing
@@ -27,8 +27,9 @@ async def call_serve(
     """One tool call on `serve`. A refusal from serve is a ToolError; any failure to reach it or
     get an answer is ServeUnavailable."""
     try:
+        token = await anyio.to_thread.run_sync(lambda: verified_token(cfg, timeout_s=timeout_s))
         async with Client(
-            local_url(cfg) + "/mcp", timeout=CALL_TIMEOUT_S, init_timeout=timeout_s
+            local_url(cfg) + "/mcp", auth=token, timeout=CALL_TIMEOUT_S, init_timeout=timeout_s
         ) as client:
             result = await client.call_tool(tool, args)
     except ToolError:

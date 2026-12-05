@@ -1,10 +1,12 @@
 import os
 import plistlib
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from llm_kb.config import LocalSettings, MachineConfig
 from llm_kb.launchd import LABEL, install, plist_for, status, uninstall
 
 EXE = "/Users/someone/.local/bin/llm-kb"
@@ -85,24 +87,36 @@ def test_uninstall_removes_plist(dirs: dict[str, Path]) -> None:
     uninstall(agents_dir=dirs["agents_dir"], run=run)  # not installed: still fine
 
 
-def test_status_reports_agent_and_health(dirs: dict[str, Path], unused_tcp_port: int) -> None:
+def _cfg_on_port(
+    machine_config: Callable[..., MachineConfig], dirs: dict[str, Path], port: int
+) -> MachineConfig:
+    kb = dirs["config_path"].parent / "kb"
+    kb.mkdir()
+    return machine_config(kb).model_copy(update={"local": LocalSettings(port=port)})
+
+
+def test_status_reports_agent_and_health(
+    dirs: dict[str, Path], unused_tcp_port: int, machine_config: Callable[..., MachineConfig]
+) -> None:
     run = FakeLaunchctl()
+    cfg = _cfg_on_port(machine_config, dirs, unused_tcp_port)
     url = f"http://127.0.0.1:{unused_tcp_port}"
-    assert status(url=url, agents_dir=dirs["agents_dir"], run=run) == [
+    assert status(cfg, agents_dir=dirs["agents_dir"], run=run) == [
         "launchd agent: not installed",
         f"serve: not answering at {url}",
     ]
     install(exe=EXE, run=run, **dirs)
-    assert status(url=url, agents_dir=dirs["agents_dir"], run=run)[0] == (
+    assert status(cfg, agents_dir=dirs["agents_dir"], run=run)[0] == (
         "launchd agent: loaded (state = running)"
     )
 
 
-def test_status_installed_but_not_loaded(dirs: dict[str, Path], unused_tcp_port: int) -> None:
+def test_status_installed_but_not_loaded(
+    dirs: dict[str, Path], unused_tcp_port: int, machine_config: Callable[..., MachineConfig]
+) -> None:
     run = FakeLaunchctl()
     install(exe=EXE, run=run, **dirs)
     run(["launchctl", "bootout", f"{DOMAIN}/{LABEL}"])  # stopped by hand
-    lines = status(
-        url=f"http://127.0.0.1:{unused_tcp_port}", agents_dir=dirs["agents_dir"], run=run
-    )
+    cfg = _cfg_on_port(machine_config, dirs, unused_tcp_port)
+    lines = status(cfg, agents_dir=dirs["agents_dir"], run=run)
     assert lines[0] == "launchd agent: installed, not loaded"

@@ -6,6 +6,8 @@ import os
 import plistlib
 from pathlib import Path
 
+from llm_kb.auth import local_url
+from llm_kb.config import MachineConfig
 from llm_kb.errors import ConfigError
 from llm_kb.mode import Runner
 from llm_kb.serve import fetch_status
@@ -58,7 +60,8 @@ def uninstall(*, agents_dir: Path, run: Runner) -> str:
     return f"removed {path}; serve stopped"
 
 
-def status(*, url: str, agents_dir: Path, run: Runner) -> list[str]:
+def status(cfg: MachineConfig, *, agents_dir: Path, run: Runner) -> list[str]:
+    url = local_url(cfg)
     if not _plist_path(agents_dir).exists():
         agent = "launchd agent: not installed"
     else:
@@ -71,7 +74,7 @@ def status(*, url: str, agents_dir: Path, run: Runner) -> list[str]:
         agent = (
             f"launchd agent: loaded ({state})" if loaded else "launchd agent: installed, not loaded"
         )
-    info = fetch_status(url, timeout_s=5)
+    info = fetch_status(cfg, timeout_s=5)
     if info is None:
         return [agent, f"serve: not answering at {url}"]
     pending, embedder = len(info["pending"]), info["embedder"]
