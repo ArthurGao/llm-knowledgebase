@@ -338,3 +338,30 @@ def test_cli_service_install_status_uninstall(
     assert cli.main(["service", "uninstall"]) == 0
     assert not (tmp_path / "agents/io.github.llm-kb.serve.plist").exists()
     assert {c[1] for c in calls} == {"bootout", "bootstrap", "print"}
+
+
+def test_cli_eval_uses_its_own_index_and_prints_the_report(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, cfg, _ = setup
+    golden = tmp_path / "golden.jsonl"
+    row = {
+        "id": "port",
+        "question": "Which port does the local listener use?",
+        "file": "global/machine/ports.md",
+        "evidence": "The local listener uses 8770.",
+    }
+    golden.write_text(json.dumps(row) + "\n")
+    monkeypatch.setattr(cli, "eval_counter", lambda path: lambda text: len(text.split()))
+    out_file = tmp_path / "report.md"
+    args = ["eval", str(golden), "--modes", "files,bm25", "--runs", str(tmp_path / "runs")]
+    assert cli.main([*args, "--out", str(out_file)]) == 0
+    out = capsys.readouterr().out
+    assert "| files | 1.00 | 1.00 | 1.00 | 1.00 |" in out  # no README here: the page first
+    assert "| bm25 | 1.00 |" in out
+    assert out_file.read_text() == out.rstrip("\n")
+    assert (cfg.index_dir.with_name("eval-index") / "state.sqlite").is_file()
+    assert not cfg.index_dir.exists()  # serve's index is never opened

@@ -1,0 +1,3 @@
+{"id": "port", "question": "Which port does the knowledge base listener use?", "file": "global/machine/ports.md", "evidence": "8770 | knowledge base listener", "kind": "identifier"}
+{"id": "native", "question": "Why is the embedding server not containerised?", "file": "global/machine/services.md", "evidence": "the GPU is not reachable from", "kind": "paraphrase"}
+{"id": "alpha-http", "question": "When did alpha decide to call the search service over HTTP?", "file": "projects/alpha/README.md", "evidence": "alpha talks to the search service over HTTP", "kind": "project", "project": "alpha"}

@@ -942,6 +942,40 @@ wheels = [
 ]
 
 [[package]]
+name = "lite-eval"
+version = "0.4.1"
+source = { url = "https://github.com/ArthurGao/lite-eval/releases/download/v0.4.1/lite_eval-0.4.1-py3-none-any.whl" }
+dependencies = [
+    { name = "httpx2" },
+    { name = "jinja2" },
+    { name = "numpy" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "pyyaml" },
+    { name = "typer" },
+]
+wheels = [
+    { url = "https://github.com/ArthurGao/lite-eval/releases/download/v0.4.1/lite_eval-0.4.1-py3-none-any.whl", hash = "sha256:01afcfcf388d39a65f7416caf0edf19d9e53651772c8568aeb6fcd845d704251" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.133,<1" },
+    { name = "httpx2", specifier = ">=2.16,<3" },
+    { name = "jinja2", specifier = ">=3.1,<4" },
+    { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "pydantic", specifier = ">=2.9,<3" },
+    { name = "pydantic-settings", specifier = ">=2.6,<3" },
+    { name = "pyyaml", specifier = ">=6.0.1,<7" },
+    { name = "ranx", marker = "extra == 'ranking'", specifier = ">=0.3.21,<0.4" },
+    { name = "scipy", marker = "extra == 'ranking'", specifier = ">=1.13,<2" },
+    { name = "starlette", marker = "extra == 'server'", specifier = ">=1.2.0,<2" },
+    { name = "typer", specifier = ">=0.19,<1" },
+    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.32,<1" },
+]
+provides-extras = ["ranking", "server"]
+
+[[package]]
 name = "lite-model"
 version = "0.8.0"
 source = { url = "https://github.com/ArthurGao/lite-model/releases/download/v0.8.0/lite_model-0.8.0-py3-none-any.whl" }
@@ -996,8 +1030,14 @@ dependencies = [
     { name = "tomlkit" },
 ]
 
+[package.optional-dependencies]
+eval = [
+    { name = "lite-eval" },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "llm-knowledgebase", extra = ["eval"] },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -1006,12 +1046,15 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastmcp", specifier = "==4.2.7" },
+    { name = "lite-eval", marker = "extra == 'eval'", url = "https://github.com/ArthurGao/lite-eval/releases/download/v0.4.1/lite_eval-0.4.1-py3-none-any.whl" },
     { name = "lite-rag", extras = ["chroma"], git = "https://github.com/ArthurGao/lite-rag?rev=1b11598a3d6edb309ac1718e4d0f87d7ac38ff0d" },
     { name = "tomlkit", specifier = ">=0.13" },
 ]
+provides-extras = ["eval"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "llm-knowledgebase", extras = ["eval"] },
     { name = "mypy", specifier = "==1.20.2" },
     { name = "pytest", specifier = "==9.0.3" },
     { name = "ruff", specifier = "==0.15.12" },

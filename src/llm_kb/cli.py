@@ -4,7 +4,9 @@ found differences, 2 bad input or configuration, 3 path refused."""
 import argparse
 import json
 import os
+import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from shutil import which
 from typing import Any
@@ -31,6 +33,15 @@ from llm_kb.snapshot import export_snapshot, import_snapshot
 from llm_kb.stdio_front import build_front, call_serve
 
 mode_runner = run_command  # tests replace the client CLIs here
+
+
+def eval_counter(tokenizer: Path | None) -> Callable[[str], int]:
+    """The fixed tokenizer `llm-kb eval` counts with (tests replace it: no model files in CI)."""
+    from llm_kb.evaluate import counter_from, default_counter
+
+    return default_counter() if tokenizer is None else counter_from(tokenizer)
+
+
 SERVE_RUNNING = "llm-kb serve is running (it keeps the index current); stop it first"
 
 
@@ -74,6 +85,13 @@ def _parser() -> argparse.ArgumentParser:
     st.add_argument(
         "--fix", action="store_true", help="with --verify: reconcile, then verify again"
     )
+    ev = sub.add_parser("eval", help="measure retrieval on a golden set (§14; the eval extra)")
+    ev.add_argument("golden", type=Path, help="JSONL: id, question, file, evidence, kind, project")
+    ev.add_argument("--modes", default="files,grep,bm25,hybrid")
+    ev.add_argument("--negatives", type=Path, help="prompts the KB cannot answer, one per line")
+    ev.add_argument("--runs", type=Path, help="lite-eval runs (default: eval/ beside the index)")
+    ev.add_argument("--tokenizer", type=Path, help="tokenizer.json (default: bge-m3's, cached)")
+    ev.add_argument("--out", type=Path, help="also write the report to this file")
     snap = sub.add_parser("snapshot", help="move an index between machines (design §7.7)")
     snap.add_argument("action", choices=["export", "import"])
     snap.add_argument("file", type=Path)
@@ -104,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "mcp":
             build_front(cfg).run(transport="stdio", show_banner=False)
             return 0
+        if args.cmd == "eval":
+            return _eval(args, cfg)
         kb_cfg = load_kb_config(cfg.kb_root)
         if args.cmd == "read":
             res = read_lines(
@@ -161,6 +181,37 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:  # a file the command was pointed at: missing, unreadable, ...
         print(f"llm-kb: {exc}", file=sys.stderr)
         return 2
+
+
+def _eval(args: argparse.Namespace, cfg: MachineConfig) -> int:
+    """On an index of its own beside serve's (serve keeps that one locked), brought up to date
+    first: the golden set is measured against the files as they are now."""
+    try:
+        from llm_kb.evaluate import evaluate, load_golden, report
+    except ImportError as exc:
+        raise LlmKbError(f"llm-kb eval needs the eval extra ({exc.name} is missing)") from exc
+    count = eval_counter(args.tokenizer)
+    eval_cfg = cfg.model_copy(update={"index_dir": cfg.index_dir.with_name("eval-index")})
+    service = _open_service(eval_cfg)
+    try:
+        service.reconcile()
+        questions = load_golden(args.golden, service.root, service.kb_cfg)
+        negatives = (
+            [line for line in args.negatives.read_text("utf-8").splitlines() if line.strip()]
+            if args.negatives
+            else []
+        )
+        runs = args.runs or cfg.index_dir.with_name("eval")
+        modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+        name = re.sub(r"[^a-z0-9._-]+", "-", args.golden.stem.lower()).strip("-.") or "golden"
+        results = evaluate(service, questions, modes=modes, runs=runs, count=count, name=name)
+        text = report(results, service, negatives)
+    finally:
+        service.close()
+    print(text)
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+    return 0
 
 
 def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:

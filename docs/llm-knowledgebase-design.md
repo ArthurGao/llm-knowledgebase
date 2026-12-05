@@ -418,6 +418,24 @@ Through lite-eval like the other lite modules. Gate for recommending search mode
 lower than files mode, tokens clearly lower. The hook threshold (§12) comes from the same run. An
 agent-loop measurement (a real model choosing its own reads) is optional, owner-run only.
 
+As built (K3, 2026-12-06; `llm_kb.evaluate`, `llm-kb eval`), the builder's calls:
+- A question names its file and a verbatim **evidence quote** from one line, not a line range: the
+  label survives edits to the page (the lite-rag convention, and lite-eval's evidence mode). A hit
+  answers when its lines (search) or its file (files mode) hold the quote. `load_golden` refuses a
+  quote that is not in its file.
+- The real set is the questions the owner asked in past sessions (mined from the Claude Code session
+  logs: the episodic-memory index did not load) — 21 of them; 14 more written from KB content to fill
+  gaps are a second set (`golden-derived.jsonl`), reported apart. Both sets and the prompts the KB
+  cannot answer (`negatives.txt`, for the hook) live in `projects/llm-knowledgebase/eval/`.
+- Files mode reads README.md, the project's README for a project question, then the 3 pages
+  matching most of the question's keywords (question words dropped), whole, with line numbers as a
+  Read tool shows them. Search modes ask for the default k (5), as a client does.
+- Tokens: bge-m3's tokenizer (already on the machine; one fixed tokenizer for every mode).
+- The run uses an index of its own (`eval-index` beside serve's), brought up to date first; serve's
+  stays locked and untouched.
+- Hook threshold: per candidate top score, the share of KB questions whose answer is in the top 3
+  injected hits, against the share of non-KB prompts that would inject anything.
+
 ## 15. Adoption by the owner's KB
 
 In the KB repo (one commit, additive):

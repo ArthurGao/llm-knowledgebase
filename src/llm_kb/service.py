@@ -55,7 +55,15 @@ class KbService:
             search_cfg = cfg
             backend = index
         self.syncer = Syncer(self.root, self.kb_cfg, self.state, backend)
+        self._backend = backend
         self.searcher = Searcher(self.root, self.kb_cfg, search_cfg, self.state, backend)
+
+    def searcher_for(self, backend: Literal["hybrid", "bm25", "grep"]) -> Searcher:
+        """A searcher over this KB with another backend (the evaluation compares them)."""
+        cfg = self.cfg.model_copy(
+            update={"search": self.cfg.search.model_copy(update={"backend": backend})}
+        )
+        return Searcher(self.root, self.kb_cfg, cfg, self.state, self._backend)
 
     def search(
         self,

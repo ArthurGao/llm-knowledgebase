@@ -13,11 +13,18 @@ dependencies = [
     "tomlkit>=0.13",
 ]
 
+[project.optional-dependencies]
+# The retrieval evaluation (design §14): lite-eval runs it, as for the other lite modules.
+eval = [
+    "lite-eval @ https://github.com/ArthurGao/lite-eval/releases/download/v0.4.1/lite_eval-0.4.1-py3-none-any.whl",
+]
+
 [project.scripts]
 llm-kb = "llm_kb.cli:main"
 
 [dependency-groups]
 dev = [
+    "llm-knowledgebase[eval]",  # CI tests the eval harness
     "pytest==9.0.3",
     "ruff==0.15.12",
     "mypy==1.20.2",
