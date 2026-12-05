@@ -140,7 +140,8 @@ scope = "root"
 
 [remote]                              # applies to the remote listener only
 read_deny  = ["global/machine/**", "global/accounts/**", "inbox/**"]
-write_deny = ["global/machine/**", "global/accounts/**", "**/CLAUDE.md", "**/AGENTS.md"]
+write_deny = ["global/machine/**", "global/accounts/**", "**/CLAUDE.md", "**/AGENTS.md",
+              "WRITING-GUIDE.md"]
 writes = true                         # false = hosted clients are read-only
 
 [write]
@@ -149,7 +150,9 @@ inbox = "inbox/"                      # where kb_note writes
 max_bytes = 20000                     # per write
 ```
 
-Built-in, not configurable off: gitignored files are never indexed or served; files outside the KB root
+Built-in, not configurable off: remote writes never touch `.llm-kb.toml` or the file
+`[write].guidelines` names (it is served to agents as their writing rules, so a write there would
+persist an instruction; added 2026-12-05 after a security review, enforced from K4); gitignored files are never indexed or served; files outside the KB root
 (symlinks included) are never served; `.git/` is never touched.
 
 ### 6.2 `~/.config/llm-kb/config.toml` — per machine (describes the deployment)
