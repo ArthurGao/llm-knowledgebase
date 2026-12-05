@@ -272,6 +272,13 @@ all but `in_sync` are empty. `--fix` runs a reconcile and deletes orphans, then 
   root and file hashes, so only files that changed since the snapshot are re-embedded.
 - A snapshot contains the KB's text and vectors of it: it is as private as the KB. The tool writes it to
   a path the user chooses and uploads nothing.
+- Import trusts a snapshot only as far as it can check it (added 2026-12-05 after a security review):
+  members must be regular files of the index's own kinds (`.sqlite`, `.sqlite3`, `.db`, `.bin`,
+  `.pickle`) under `index/`, and every pickle must load as plain data — Chroma reads its HNSW metadata
+  with `pickle.load`, so a crafted pickle would otherwise run code when the index opens. What import
+  cannot check is the text and vectors themselves: a crafted snapshot could make search return
+  misleading snippets for files whose hashes it knows. Import only snapshots you made; signing them is
+  left out on purpose (one owner, snapshots moved between the owner's machines).
 
 ## 8. MCP tools
 

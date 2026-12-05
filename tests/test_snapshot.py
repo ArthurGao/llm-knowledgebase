@@ -184,3 +184,75 @@ def test_snapshot_import_unreadable_archive_is_llmkb_error(
         import_snapshot(_cfg(root, tmp_path / "idx_c"), junk)
     with pytest.raises(LlmKbError, match="cannot open snapshot"):
         import_snapshot(_cfg(root, tmp_path / "idx_c"), tmp_path / "missing.tar.gz")
+
+
+def _with_extra_member(good: Path, out_path: Path, member: tarfile.TarInfo, payload: bytes) -> Path:
+    with tarfile.open(good) as src, tarfile.open(out_path, "w:gz") as out:
+        for m in src.getmembers():
+            out.addfile(m, src.extractfile(m) if m.isfile() else None)
+        member.size = len(payload)
+        out.addfile(member, io.BytesIO(payload))
+    return out_path
+
+
+class _Payload:
+    def __init__(self, marker: Path) -> None:
+        self.marker = marker
+
+    def __reduce__(self) -> tuple[object, tuple[str]]:
+        return (Path.touch, (str(self.marker),))  # code that runs on pickle.load
+
+
+def test_snapshot_refuses_pickle_that_would_run_code(
+    exported: tuple[Path, Path, Searcher], tmp_path: Path
+) -> None:
+    import pickle
+
+    root, good, _ = exported
+    marker = tmp_path / "pwned"
+    evil = _with_extra_member(
+        good,
+        tmp_path / "evil.tar.gz",
+        tarfile.TarInfo("index/lite_rag/chroma/seg/index_metadata.pickle"),
+        pickle.dumps(_Payload(marker)),
+    )
+    target = tmp_path / "idx_p"
+    with pytest.raises(LlmKbError, match="pickle"):
+        import_snapshot(_cfg(root, target), evil)
+    assert not marker.exists()
+    assert not target.exists()
+
+
+def test_snapshot_accepts_plain_data_pickle(
+    exported: tuple[Path, Path, Searcher], tmp_path: Path
+) -> None:
+    import pickle
+
+    root, good, _ = exported
+    data = {"dimensionality": 1024, "id_to_label": {"a.md#0": 1}, "max_seq_id": None}
+    ok = _with_extra_member(
+        good,
+        tmp_path / "ok.tar.gz",
+        tarfile.TarInfo("index/lite_rag/chroma/seg/index_metadata.pickle"),
+        pickle.dumps(data),
+    )
+    import_snapshot(_cfg(root, tmp_path / "idx_q"), ok)
+    assert (tmp_path / "idx_q/lite_rag/chroma/seg/index_metadata.pickle").is_file()
+
+
+@pytest.mark.parametrize("kind", ["script", "symlink"])
+def test_snapshot_refuses_unexpected_file_kinds(
+    exported: tuple[Path, Path, Searcher], tmp_path: Path, kind: str
+) -> None:
+    root, good, _ = exported
+    if kind == "script":
+        member = tarfile.TarInfo("index/lite_rag/run.py")
+    else:
+        member = tarfile.TarInfo("index/link.sqlite")
+        member.type = tarfile.SYMTYPE
+        member.linkname = "state.sqlite"
+    bad = _with_extra_member(
+        good, tmp_path / "bad.tar.gz", member, b"" if kind == "symlink" else b"x"
+    )
+    with pytest.raises(LlmKbError, match="unexpected snapshot member"):
+        import_snapshot(_cfg(root, tmp_path / "idx_r"), bad)

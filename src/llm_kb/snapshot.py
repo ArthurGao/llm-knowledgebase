@@ -3,6 +3,7 @@
 with SQLite's backup API, never as raw bytes of a live database."""
 
 import json
+import pickle
 import shutil
 import sqlite3
 import tarfile
@@ -20,6 +21,28 @@ from llm_kb.state import StateDB, now_iso
 
 SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db")
 SKIP_SUFFIXES = ("-wal", "-shm", "-journal")
+# What an index holds: SQLite databases, Chroma's HNSW files and its metadata pickle.
+INDEX_SUFFIXES = (*SQLITE_SUFFIXES, ".bin", ".pickle")
+
+
+class _DataOnlyUnpickler(pickle.Unpickler):
+    """Chroma loads its HNSW metadata with pickle.load, so a crafted snapshot could run code when
+    the index opens. That file holds only dicts, strings, numbers and None: refusing every class
+    lookup lets those load and stops anything that would call a function."""
+
+    def find_class(self, module: str, name: str) -> object:
+        raise pickle.UnpicklingError(f"refers to {module}.{name}")
+
+
+def _check_pickles(index_dir: Path) -> None:
+    for path in index_dir.rglob("*.pickle"):
+        try:
+            with path.open("rb") as f:
+                _DataOnlyUnpickler(f).load()
+        except Exception as exc:  # any failure: the file is not plain data
+            raise LlmKbError(
+                f"refusing snapshot: {path.name} is not a plain-data pickle ({exc})"
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -124,7 +147,12 @@ def import_snapshot(cfg: MachineConfig, src: Path, *, force: bool = False) -> Ma
             )
         for member in tar.getmembers():
             name = member.name
-            if name not in ("manifest.json", "index") and not name.startswith("index/"):
+            expected = (
+                (member.isfile() and name == "manifest.json")
+                or (member.isdir() and (name == "index" or name.startswith("index/")))
+                or (member.isfile() and name.startswith("index/") and name.endswith(INDEX_SUFFIXES))
+            )
+            if not expected:
                 raise LlmKbError(f"unexpected snapshot member {name!r}")
         occupied = target.exists() and any(target.iterdir())
         if occupied and not force:
@@ -139,6 +167,7 @@ def import_snapshot(cfg: MachineConfig, src: Path, *, force: bool = False) -> Ma
             unpacked = Path(tmp) / "index"
             if not (unpacked / "state.sqlite").is_file():
                 raise LlmKbError(f"snapshot {src} holds no index (index/state.sqlite missing)")
+            _check_pickles(unpacked)
             if occupied:
                 stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
                 target.rename(target.with_name(f"{target.name}.bak-{stamp}"))
