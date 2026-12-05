@@ -117,7 +117,10 @@ first): `serve` creates a random token in `serve.token` beside the index (mode 0
 `/mcp` and `/status` without `Authorization: Bearer <token>`; `/health` and `/auth` stay open. A client
 first asks `/auth?nonce=<random>` and sends the token only when the answer is
 `HMAC-SHA256(token, nonce)`, so a process squatting on the port never receives it; the stdio front then
-answers from the files.
+answers from the files. Accepted residual risk (2026-12-05): the proof and the MCP connection
+are separate connections, so a process that binds the port in the moment between them (serve must
+exit in that window) would receive the token; closing it needs a Unix socket or a per-request
+challenge, not worth it on a single-user Mac. Rotate by deleting `serve.token` and restarting serve.
 
 MCP framework: FastMCP (Python), because its OAuth proxy (`GitHubProvider` / `OAuthProxy`) provides DCR,
 PKCE, metadata endpoints, JWT issuing and encrypted client storage (designer's call; verify the current
