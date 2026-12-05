@@ -1,0 +1,136 @@
+"""The two configuration files (design §6): `.llm-kb.toml` describes a KB and is committed in it;
+`~/.config/llm-kb/config.toml` describes one machine's deployment."""
+
+import os
+import tomllib
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from llm_kb.errors import ConfigError
+
+KB_CONFIG_NAME = ".llm-kb.toml"
+DEFAULT_MACHINE_CONFIG = Path("~/.config/llm-kb/config.toml")
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScopeRule(_Strict):
+    pattern: str
+    scope: str
+
+
+class RemotePolicy(_Strict):
+    read_deny: list[str] = []
+    write_deny: list[str] = []
+    writes: bool = True
+
+
+class WritePolicy(_Strict):
+    guidelines: str | None = None
+    inbox: str | None = None
+    max_bytes: int = 20000
+
+
+class KbConfig(_Strict):
+    version: Literal[1] = 1
+    include: list[str] = ["**/*.md"]
+    exclude: list[str] = []
+    scopes: list[ScopeRule] = []
+    remote: RemotePolicy = RemotePolicy()
+    write: WritePolicy = WritePolicy()
+
+
+class LocalSettings(_Strict):
+    mode: Literal["search", "files"] = "search"
+    port: int = 8770
+
+
+class OAuthSettings(_Strict):
+    provider: str = "github"
+    client_id_env: str = "LLM_KB_OAUTH_CLIENT_ID"
+    client_secret_env: str = "LLM_KB_OAUTH_CLIENT_SECRET"
+    jwt_signing_key_env: str = "LLM_KB_JWT_KEY"
+    storage_key_env: str = "LLM_KB_STORAGE_KEY"
+    allowed_users: list[str] = []
+
+
+class RemoteSettings(_Strict):
+    enabled: bool = False
+    port: int = 8771
+    public_url: str | None = None
+    auth: Literal["bearer", "oauth"] = "bearer"
+    bearer_token_env: str = "LLM_KB_BEARER"
+    oauth: OAuthSettings = OAuthSettings()
+
+
+class SearchSettings(_Strict):
+    backend: Literal["hybrid", "bm25", "grep"] = "hybrid"
+    default_k: int = 5
+    snippet_chars: int = 300
+
+
+class EmbeddingSettings(_Strict):
+    provider: str = "ollama"
+    model: str = "bge-m3:567m"
+    base_url: str | None = None
+    dimensions: int = 1024  # always set: lite-rag probes the embedder for it otherwise (§7.4)
+    timeout_s: float = 10.0
+    # Sizes chunks in the model's tokens. None = lite-rag's profile for the model (downloads the
+    # tokenizer once from Hugging Face); "" = estimate from characters, no network.
+    tokenizer: str | None = None
+
+
+class MachineConfig(_Strict):
+    kb_root: Path
+    index_dir: Path
+    local: LocalSettings = LocalSettings()
+    remote: RemoteSettings = RemoteSettings()
+    search: SearchSettings = SearchSettings()
+    embedding: EmbeddingSettings = EmbeddingSettings()
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: not valid TOML: {exc}") from exc
+
+
+def _validate[M: BaseModel](model: type[M], path: Path) -> M:
+    try:
+        return model.model_validate(_read_toml(path))
+    except ValidationError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def load_kb_config(kb_root: Path) -> KbConfig:
+    """The KB's own rules; a KB without `.llm-kb.toml` gets the defaults."""
+    path = kb_root / KB_CONFIG_NAME
+    if not path.exists():
+        return KbConfig()
+    return _validate(KbConfig, path)
+
+
+def load_machine_config(path: Path | None = None) -> MachineConfig:
+    """This machine's deployment: `path`, else `$LLM_KB_CONFIG`, else the default location."""
+    if path is None:
+        path = Path(os.environ.get("LLM_KB_CONFIG") or DEFAULT_MACHINE_CONFIG)
+    path = path.expanduser()
+    if not path.exists():
+        raise ConfigError(f"{path}: machine config not found")
+    cfg = _validate(MachineConfig, path)
+    kb_root = cfg.kb_root.expanduser().resolve()
+    index_dir = cfg.index_dir.expanduser().resolve()
+    if not kb_root.is_dir():
+        raise ConfigError(f"{path}: kb_root {kb_root} is not a directory")
+    if index_dir == kb_root or index_dir.is_relative_to(kb_root):
+        raise ConfigError(
+            f"{path}: index_dir {index_dir} is inside kb_root {kb_root}; "
+            "the index must live outside the KB (design §7.5)"
+        )
+    return cfg.model_copy(update={"kb_root": kb_root, "index_dir": index_dir})

@@ -1,0 +1,50 @@
+[project]
+name = "llm-knowledgebase"
+version = "0.0.1"
+description = "Any folder of Markdown as a knowledge base every AI client can search, read and write over MCP"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+# Retrieval is lite-rag, pinned by commit (design §3). Its chroma extra is the embedded backend.
+dependencies = [
+    "lite-rag[chroma] @ git+https://github.com/ArthurGao/lite-rag@1b11598a3d6edb309ac1718e4d0f87d7ac38ff0d",
+]
+
+[project.scripts]
+llm-kb = "llm_kb.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.3",
+    "ruff==0.15.12",
+    "mypy==1.20.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "llm_kb"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "RUF"]
+
+[tool.ruff.format]
+exclude = ["*.md"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src", "tests"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# jieba (lite-rag's BM25 tokenizer) has invalid escape sequences in its regexes.
+filterwarnings = ["ignore:invalid escape sequence:SyntaxWarning"]

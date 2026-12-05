@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+dist/
+.env
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.superpowers/
+# A global excludesfile hides CLAUDE.md; this repo tracks it.
+!CLAUDE.md
