@@ -365,3 +365,18 @@ def test_cli_eval_uses_its_own_index_and_prints_the_report(
     assert out_file.read_text() == out.rstrip("\n")
     assert (cfg.index_dir.with_name("eval-index") / "state.sqlite").is_file()
     assert not cfg.index_dir.exists()  # serve's index is never opened
+
+
+def test_cli_writes_lists_uncommitted_tool_writes(
+    setup: tuple[Path, MachineConfig, DownEmbedder], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, cfg, embedder = setup
+    service = KbService(cfg, Index.open(cfg, embedder=embedder))
+    try:
+        service.create("global/new.md", "# New\n", "a new page", client="claude-desktop")
+    finally:
+        service.close()
+    capsys.readouterr()
+    assert cli.main(["writes"]) == 0
+    out = capsys.readouterr().out
+    assert "kb_create  global/new.md  a new page  (claude-desktop, local)" in out

@@ -23,3 +23,13 @@ class IndexBusy(LlmKbError):
 
 class ServeUnavailable(LlmKbError):
     """`llm-kb serve` could not be reached or did not answer."""
+
+
+class WriteRefused(LlmKbError):
+    """A write's content or target state is refused (text not found once, file exists or changed,
+    too large, a secret); path policy refusals are PathRefused."""
+
+
+class ServeCallFailed(LlmKbError):
+    """`serve` took a tool call and then failed to answer: the call may have run, so it is not
+    repeated against the files."""

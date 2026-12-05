@@ -63,9 +63,15 @@ def is_kb_file(root: Path, cfg: KbConfig, rel: str) -> bool:
     """`rel in list_kb_files(root, cfg)` for one path, without listing the whole KB."""
     if not rel or PurePosixPath(rel).as_posix() != rel or not passes_rules(root, cfg, rel):
         return False
+    return not is_git_ignored(root, rel)
+
+
+def is_git_ignored(root: Path, rel: str) -> bool:
+    """Whether git's ignore rules match `rel` (tracked or not, existing or not); False when `root`
+    is not a repository's top level."""
     if not _is_git_root(root):
-        return True
+        return False
     ignored = run_git(root, "check-ignore", "-q", "--no-index", "--", rel)
     if ignored.returncode not in (0, 1):
         raise OSError(f"git check-ignore failed in {root}: {ignored.stderr.strip()}")
-    return ignored.returncode == 1
+    return ignored.returncode == 0

@@ -28,9 +28,10 @@ from llm_kb.launchd import AGENTS_DIR, LOG_DIR, install, status, uninstall
 from llm_kb.mode import DESKTOP_CONFIG, default_exe, run_command, set_mode
 from llm_kb.read import read_lines
 from llm_kb.serve import fetch_status, run_serve
-from llm_kb.service import KbService
+from llm_kb.service import KbService, journal_path
 from llm_kb.snapshot import export_snapshot, import_snapshot
 from llm_kb.stdio_front import build_front, call_serve
+from llm_kb.write import uncommitted_writes
 
 mode_runner = run_command  # tests replace the client CLIs here
 
@@ -92,6 +93,7 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("--runs", type=Path, help="lite-eval runs (default: eval/ beside the index)")
     ev.add_argument("--tokenizer", type=Path, help="tokenizer.json (default: bge-m3's, cached)")
     ev.add_argument("--out", type=Path, help="also write the report to this file")
+    sub.add_parser("writes", help="tool writes not yet committed, for review (§9)")
     snap = sub.add_parser("snapshot", help="move an index between machines (design §7.7)")
     snap.add_argument("action", choices=["export", "import"])
     snap.add_argument("file", type=Path)
@@ -124,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "eval":
             return _eval(args, cfg)
+        if args.cmd == "writes":
+            for e in uncommitted_writes(cfg.kb_root, journal_path(cfg)):
+                who = f"{e['client'] or 'unknown'}, {e['listener']}"
+                print(f"{e['time']}  {e['tool']}  {e['path']}  {e['reason']}  ({who})")
+            return 0
         kb_cfg = load_kb_config(cfg.kb_root)
         if args.cmd == "read":
             res = read_lines(

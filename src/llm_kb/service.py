@@ -17,10 +17,16 @@ from llm_kb.read import read_lines
 from llm_kb.search import Searcher
 from llm_kb.state import StateDB
 from llm_kb.sync import Syncer, SyncReport
+from llm_kb.write import Writer
 
 FILES_ONLY_NOTE = "llm-kb serve is not running: plain-text search over the files"
 NO_GUIDE = "This knowledge base has no writing guide."
 MAX_LIST = 500
+
+
+def journal_path(cfg: MachineConfig) -> Path:
+    """The write journal (§9), beside the index: outside the KB, never committed."""
+    return cfg.index_dir.with_name("writes.log")
 
 
 class _NoIndex:
@@ -57,6 +63,13 @@ class KbService:
         self.syncer = Syncer(self.root, self.kb_cfg, self.state, backend)
         self._backend = backend
         self.searcher = Searcher(self.root, self.kb_cfg, search_cfg, self.state, backend)
+        self.writer = Writer(
+            self.root,
+            lambda: self.kb_cfg,
+            journal_path(cfg),
+            self.syncer.lock,
+            self._after_write,
+        )
 
     def searcher_for(self, backend: Literal["hybrid", "bm25", "grep"]) -> Searcher:
         """A searcher over this KB with another backend (the evaluation compares them)."""
@@ -87,7 +100,63 @@ class KbService:
     def read(
         self, path: str, start_line: int | None = None, end_line: int | None = None
     ) -> dict[str, Any]:
-        return asdict(read_lines(self.root, self.kb_cfg, path, start_line, end_line))
+        with self.syncer.lock(path):  # a write in progress on this path finishes first
+            return asdict(read_lines(self.root, self.kb_cfg, path, start_line, end_line))
+
+    def _after_write(self, rel: str) -> None:
+        """Searchable at once. Without an index (the stdio front's files mode) nothing is synced:
+        serve's watcher picks the write up when it runs."""
+        if self.index is not None:
+            self.sync_changed([rel])
+
+    def edit(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        reason: str,
+        client: str | None = None,
+        expected_sha256: str | None = None,
+        *,
+        remote: bool = False,
+    ) -> dict[str, Any]:
+        return asdict(
+            self.writer.edit(
+                path,
+                old_text,
+                new_text,
+                reason,
+                client=client,
+                expected_sha256=expected_sha256,
+                remote=remote,
+            )
+        )
+
+    def create(
+        self,
+        path: str,
+        content: str,
+        reason: str,
+        client: str | None = None,
+        *,
+        remote: bool = False,
+    ) -> dict[str, Any]:
+        return asdict(self.writer.create(path, content, reason, client=client, remote=remote))
+
+    def note(
+        self,
+        title: str,
+        content: str,
+        suggested_target: str | None = None,
+        client: str | None = None,
+        *,
+        remote: bool = False,
+    ) -> dict[str, Any]:
+        return asdict(
+            self.writer.note(
+                title, content, suggested_target=suggested_target, client=client, remote=remote
+            )
+        )
 
     def list(self, path_prefix: str = "") -> dict[str, Any]:
         paths = [p for p in list_kb_files(self.root, self.kb_cfg) if p.startswith(path_prefix)]

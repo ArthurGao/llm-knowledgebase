@@ -98,3 +98,18 @@ def test_watcher_survives_unexpected_error(
     time.sleep(0.3)
     (watched.root / "second.md").write_text("# Second\n\nafter the error\n")
     assert wait_until(lambda: watched.state.get("second.md") is not None)
+
+
+def test_watch_sees_a_tool_created_page_deleted_and_a_tool_edited_page_deleted(
+    watched: KbService,
+) -> None:
+    """macOS FSEvents reports later events of a file made by hard-linking a temp file under the
+    temp file's name: a page kb_create made that way and then deleted stayed in the index
+    (found live 2026-12-06)."""
+    watched.create("made.md", "# Made\n\nokapi\n", "r")
+    watched.edit("x/doc.md", "xylophone notes", "xylophone tunes", "r")
+    time.sleep(0.5)  # the watcher's own events for the writes have passed
+    (watched.root / "made.md").unlink()
+    (watched.root / "x/doc.md").unlink()
+    assert wait_until(lambda: watched.state.get("made.md") is None)
+    assert wait_until(lambda: watched.state.get("x/doc.md") is None)

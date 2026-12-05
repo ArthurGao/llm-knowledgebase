@@ -54,11 +54,49 @@ async def _call(service: KbService, tool: str, args: dict[str, Any]) -> Any:
         return (await client.call_tool(tool, args)).data
 
 
-async def test_tools_listed_read_only(service: KbService) -> None:
+async def test_read_tools_are_read_only_and_write_tools_are_not(service: KbService) -> None:
     async with Client(build_mcp(service)) as client:
-        tools = await client.list_tools()
-    assert {t.name for t in tools} == {"kb_search", "kb_read", "kb_list", "kb_guidelines"}
-    assert all(t.annotations is not None and t.annotations.read_only_hint for t in tools)
+        tools = {t.name: t.annotations for t in await client.list_tools()}
+    reads = {"kb_search", "kb_read", "kb_list", "kb_guidelines"}
+    writes = {"kb_edit", "kb_create", "kb_note"}
+    assert set(tools) == reads | writes
+    assert all(tools[n].read_only_hint for n in reads)
+    # no readOnlyHint: clients ask the user to confirm each write (design §9)
+    assert all(tools[n].read_only_hint is False for n in writes)
+    assert tools["kb_edit"].destructive_hint is True
+    assert tools["kb_create"].destructive_hint is False
+
+
+async def test_kb_edit_and_create_over_mcp(service: KbService) -> None:
+    seen = await _call(service, "kb_read", {"path": "projects/alpha/README.md"})
+    out = await _call(
+        service,
+        "kb_edit",
+        {
+            "path": "projects/alpha/README.md",
+            "old_text": "alpha deploy notes here.",
+            "new_text": "alpha deploys on Fridays.",
+            "reason": "deploy day",
+            "client": "test",
+            "expected_sha256": seen["sha256"],
+        },
+    )
+    assert out["path"] == "projects/alpha/README.md"
+    assert "Fridays" in (service.root / "projects/alpha/README.md").read_text()
+    made = await _call(
+        service,
+        "kb_create",
+        {"path": "projects/alpha/runbook.md", "content": "# Runbook\n", "reason": "new"},
+    )
+    assert made["path"] == "projects/alpha/runbook.md"
+    async with Client(build_mcp(service)) as client:
+        with pytest.raises(ToolError, match="already exists"):
+            await client.call_tool(
+                "kb_create",
+                {"path": "projects/alpha/runbook.md", "content": "# x\n", "reason": "again"},
+            )
+        with pytest.raises(ToolError, match="no inbox"):
+            await client.call_tool("kb_note", {"title": "t", "content": "c"})
 
 
 async def test_kb_search_result_shape(service: KbService) -> None:

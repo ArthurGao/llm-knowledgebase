@@ -9,7 +9,11 @@ from mcp.types import ToolAnnotations
 
 from llm_kb.errors import LlmKbError
 
+READ_TOOLS = frozenset({"kb_search", "kb_read", "kb_list", "kb_guidelines"})  # safe to repeat
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+# No readOnlyHint: Claude and ChatGPT ask the user to confirm each write (design §9).
+ADDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 INSTRUCTIONS = (
     "The owner's knowledge base: their projects, engineering practices, machines and accounts. "
     "Search it before answering questions about those; read the lines a hit points to with kb_read."
@@ -35,6 +39,28 @@ class KbTools(Protocol):
     def list(self, path_prefix: str = "") -> dict[str, Any]: ...
 
     def guidelines(self) -> dict[str, Any]: ...
+
+    def edit(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        reason: str,
+        client: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def create(
+        self, path: str, content: str, reason: str, client: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def note(
+        self,
+        title: str,
+        content: str,
+        suggested_target: str | None = None,
+        client: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 def _tool_errors[T](call: Callable[[], T]) -> T:
@@ -82,5 +108,41 @@ def build_mcp(service: KbTools) -> FastMCP:
         """The knowledge base's writing guide: where things go and how pages are written. Read it
         before proposing changes to the knowledge base."""
         return _tool_errors(service.guidelines)
+
+    @mcp.tool(annotations=CHANGES)
+    def kb_edit(
+        path: str,
+        old_text: str,
+        new_text: str,
+        reason: str,
+        client: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace text in a knowledge-base page. `old_text` must occur exactly once in the file
+        (copy it from kb_read, without line numbers); pass `expected_sha256` from that kb_read so
+        a page changed since is refused. `reason` says why, for the owner's review. Follow
+        kb_guidelines. Written to the working tree, never committed."""
+        return _tool_errors(
+            lambda: service.edit(path, old_text, new_text, reason, client, expected_sha256)
+        )
+
+    @mcp.tool(annotations=ADDS)
+    def kb_create(
+        path: str, content: str, reason: str, client: str | None = None
+    ) -> dict[str, Any]:
+        """Create a new Markdown page (refused if it exists: use kb_edit). Place it where
+        kb_guidelines says; `reason` says why. Written to the working tree, never committed."""
+        return _tool_errors(lambda: service.create(path, content, reason, client))
+
+    @mcp.tool(annotations=ADDS)
+    def kb_note(
+        title: str,
+        content: str,
+        suggested_target: str | None = None,
+        client: str | None = None,
+    ) -> dict[str, Any]:
+        """Leave a note in the knowledge base's inbox for the owner to file later, when you are
+        not sure where something belongs; `suggested_target` is the page you would put it in."""
+        return _tool_errors(lambda: service.note(title, content, suggested_target, client))
 
     return mcp

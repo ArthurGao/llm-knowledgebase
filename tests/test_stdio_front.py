@@ -134,3 +134,49 @@ async def test_stdio_never_sends_the_token_to_an_unproven_server(
         data = await _call(cfg, "kb_search", {"query": "listener 8770"})
     assert data["level"] == "grep" and data["note"] == FILES_ONLY_NOTE
     assert seen and all(h is None for h in seen)
+
+
+async def test_stdio_forwards_writes_to_serve(served: tuple[MachineConfig, KbService]) -> None:
+    cfg, service = served
+    out = await _call(
+        cfg,
+        "kb_create",
+        {"path": "global/new.md", "content": "# New\n\nnarwhal\n", "reason": "r"},
+    )
+    assert out["path"] == "global/new.md"
+    hits = service.search("narwhal", k=20)["hits"]
+    assert [h["source"] for h in hits if h["path"] == "global/new.md"] == ["index"]  # serve synced
+
+
+async def test_stdio_writes_to_the_files_when_serve_is_down(
+    make_kb: MakeKb, machine_config: MachineCfg, unused_tcp_port: int
+) -> None:
+    root = make_kb(dict(FILES), kb_toml=KB_TOML)
+    cfg = machine_config(root).model_copy(update={"local": LocalSettings(port=unused_tcp_port)})
+    out = await _call(
+        cfg, "kb_create", {"path": "global/new.md", "content": "# N\n", "reason": "r"}
+    )
+    assert out["path"] == "global/new.md"
+    assert (root / "global/new.md").read_text() == "# N\n"
+
+
+async def test_stdio_never_repeats_a_write_serve_took(
+    served: tuple[MachineConfig, KbService], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, service = served
+    import time
+
+    from llm_kb import stdio_front
+
+    def slow_create(*args: object, **kwargs: object) -> dict[str, object]:
+        time.sleep(2)  # serve took the call; its answer comes too late
+        return {"path": "global/slow.md", "sha256": "x"}
+
+    monkeypatch.setattr(service, "create", slow_create)
+    monkeypatch.setattr(stdio_front, "CALL_TIMEOUT_S", 0.5)
+    async with Client(build_front(cfg)) as client:
+        with pytest.raises(ToolError, match="may have"):
+            await client.call_tool(
+                "kb_create", {"path": "global/slow.md", "content": "# S\n", "reason": "r"}
+            )
+    assert not (service.root / "global/slow.md").exists()  # the files fallback did not run it

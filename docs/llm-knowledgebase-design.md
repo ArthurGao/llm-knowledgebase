@@ -342,6 +342,37 @@ All results are compact JSON; sizes are bounded so a call costs hundreds of toke
   commits (with Claude Code: "commit remote writes") or reverts with git.
 - Write tools carry no `readOnlyHint`, so Claude and ChatGPT ask the user to confirm each call.
 
+As built (K4, 2026-12-06; `llm_kb.write`), the builder's calls:
+- `kb_edit` takes an optional `expected_sha256` (the `sha256` of the client's `kb_read`): a page
+  changed since the client read it is refused, on top of the re-read just before the rename.
+- `max_bytes` caps the text a call carries (`new_text`, `content`), not the resulting page: a
+  small edit to a long page stays possible.
+- The secret scanner refuses known key shapes (private keys; Anthropic, OpenAI, GitHub, GitLab,
+  AWS, Stripe secret and webhook, Slack, Google, Hugging Face, npm keys; JWTs) and tokens of 32+
+  characters mixing upper case, lower case and digits with entropy ≥ 4.5 bits per character
+  (hex digests and paths stay below). Only the text a call adds is scanned; the refusal names the
+  kind, never the value.
+- A new page is created in place with `O_CREAT | O_EXCL | O_NOFOLLOW`, not as a temp file
+  hard-linked into place: macOS FSEvents then reports the page's later events under the temp
+  name, and a page `kb_create` made and the owner deleted stayed in the index until the next
+  reconcile (found live 2026-12-06; `test_watch` pins it). The path lock the write holds keeps the
+  sync from reading it half written. Edits still write a temp file and rename it. Any other
+  program that creates pages by hard link has the same effect on the watcher; the 300 s
+  reconcile is what catches those. `kb_read` takes the same path lock, so it never returns a
+  page half written; another program reading the file in that moment can (a create is not
+  atomic for outside readers).
+- `write_deny`, the guidelines rule and `writes = false` apply to the remote listener only
+  (§6.1); a local client may edit any KB page, as it could with its own file tools.
+- `kb_note` names notes `<inbox>/<date>-<slug>.md` and never overwrites (`-2`, `-3` …); the
+  owner's inbox is gitignored, so notes are not indexed (they are for filing, §15).
+- `client` is what the caller says it is (optional); `listener` comes from the listener.
+- The stdio front forwards writes to serve; when serve cannot be reached it writes the files
+  itself (journaled; serve's watcher indexes them later). When serve took the call and then
+  failed to answer, the write is **not** repeated: the client gets an error telling it to check
+  with `kb_read` (a read is still retried against the files).
+- `llm-kb writes` lists the latest journaled write of each path git still shows as changed,
+  untracked or ignored.
+
 ## 10. Auth
 
 | Mode | Where | Behaviour |
