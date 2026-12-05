@@ -1,21 +1,36 @@
-"""The `llm-kb` command (design §11): index, search, read, status. Exit codes: 0 ok, 1 verify
+"""The `llm-kb` command (design §11): serve, index, search, read, status. Exit codes: 0 ok, 1 verify
 found differences, 2 bad input or configuration, 3 path refused."""
 
 import argparse
 import json
+import os
 import sys
-from dataclasses import asdict
 from pathlib import Path
+from shutil import which
+from typing import Any
+
+import anyio
+from fastmcp.exceptions import ToolError
 
 from llm_kb import __version__
-from llm_kb.config import MachineConfig, load_kb_config, load_machine_config
-from llm_kb.errors import LlmKbError, PathRefused
-from llm_kb.index import Index
+from llm_kb.config import (
+    MachineConfig,
+    load_kb_config,
+    load_machine_config,
+    machine_config_path,
+)
+from llm_kb.errors import IndexBusy, LlmKbError, PathRefused, ServeUnavailable
+from llm_kb.index import Index, index_lock
+from llm_kb.launchd import AGENTS_DIR, LOG_DIR, install, status, uninstall
+from llm_kb.mode import DESKTOP_CONFIG, default_exe, run_command, set_mode
 from llm_kb.read import read_lines
-from llm_kb.search import Searcher
+from llm_kb.serve import fetch_status, local_url, run_serve
+from llm_kb.service import KbService
 from llm_kb.snapshot import export_snapshot, import_snapshot
-from llm_kb.state import StateDB
-from llm_kb.sync import Syncer, VerifyReport
+from llm_kb.stdio_front import build_front, call_serve
+
+mode_runner = run_command  # tests replace the client CLIs here
+SERVE_RUNNING = "llm-kb serve is running (it keeps the index current); stop it first"
 
 
 def open_index(cfg: MachineConfig) -> Index:
@@ -33,6 +48,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"llm-kb {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("index", help="bring the index up to date with the files")
+    sub.add_parser("serve", help="hold the index and answer MCP clients on 127.0.0.1 (§5)")
+    sv = sub.add_parser("service", help="start serve at login with launchd (macOS)")
+    sv.add_argument("action", choices=["install", "uninstall", "status"])
+    mo = sub.add_parser("mode", help="register (search) or remove (files) the kb MCP server (§15)")
+    mo.add_argument("mode", choices=["search", "files"])
+    m = sub.add_parser("mcp", help="the MCP server a client starts; forwards to serve (§5)")
+    m.add_argument("--stdio", action="store_true", required=True, help="speak MCP on stdin/stdout")
     s = sub.add_parser("search", help="search the knowledge base")
     s.add_argument("query")
     s.add_argument("--k", type=int)
@@ -62,6 +84,25 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         cfg = load_machine_config(args.config)
+        if args.cmd == "serve":
+            return run_serve(cfg)
+        if args.cmd == "service":
+            print("\n".join(_service(args.action, cfg, machine_config_path(args.config))))
+            return 0
+        if args.cmd == "mode":
+            exe = default_exe(which) if args.mode == "search" else "llm-kb"
+            lines = set_mode(
+                args.mode,
+                cfg_path=machine_config_path(args.config),
+                exe=exe,
+                desktop_config=DESKTOP_CONFIG,
+                run=mode_runner,
+            )
+            print("\n".join([*lines, f"mode {args.mode}"]))
+            return 0
+        if args.cmd == "mcp":
+            build_front(cfg).run(transport="stdio", show_banner=False)
+            return 0
         kb_cfg = load_kb_config(cfg.kb_root)
         if args.cmd == "read":
             res = read_lines(
@@ -69,19 +110,28 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(res.text)
             return 0
+        if args.cmd == "search" and not args.remote:
+            served = _from_serve(cfg, "kb_search", _search_args(args))
+            if served is not None:
+                _print_search(served, args.json)
+                return 0
+        if args.cmd == "status" and not args.fix:
+            info = fetch_status(local_url(cfg), verify=args.verify)
+            if info is not None:
+                return _print_status(info | {"serve": local_url(cfg)}, args.json)
         if args.cmd == "snapshot" and args.action == "export":
-            m = export_snapshot(cfg, args.file)
+            with index_lock(cfg.index_dir):
+                m = export_snapshot(cfg, args.file)
             print(f"exported {m.files} files (kb {m.kb_head or 'not git'}) to {args.file}")
             return 0
         if args.cmd == "snapshot":
-            m = import_snapshot(cfg, args.file, force=args.force)
+            with index_lock(cfg.index_dir):
+                m = import_snapshot(cfg, args.file, force=args.force)
             print(f"imported {m.files} files from {m.created_at} (kb {m.kb_head or 'not git'})")
-        index = open_index(cfg)
+        service = _open_service(cfg)
         try:
-            state = StateDB(cfg.index_dir / "state.sqlite")
-            syncer = Syncer(cfg.kb_root, kb_cfg, state, index)
             if args.cmd in ("index", "snapshot"):  # after an import: re-embed what changed
-                rep = syncer.reconcile()
+                rep = service.reconcile()
                 print(
                     f"upserted {rep.upserted}, deleted {rep.deleted}, skipped {rep.skipped},"
                     f" pending {len(rep.transient)}"
@@ -90,22 +140,20 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  pending {path}: {error}")
                 return 0
             if args.cmd == "search":
-                result = Searcher(cfg.kb_root, kb_cfg, cfg, state, index).search(
-                    args.query, k=args.k, project=args.project, scope=args.scope, remote=args.remote
+                result = service.search(
+                    args.query, args.project, args.scope, args.k, os.getcwd(), remote=args.remote
                 )
-                if args.json:
-                    print(json.dumps(asdict(result), ensure_ascii=False))
-                else:
-                    for h in result.hits:
-                        where = " > ".join(h.heading_path)
-                        freshness = "fresh" if h.fresh else "not indexed"
-                        span = f"{h.path}:{h.start_line}-{h.end_line}"
-                        print(f"{span}  {where}  ({result.level}, {freshness})")
-                        print("    " + h.snippet.replace("\n", "\n    "))
+                _print_search(result, args.json)
                 return 0
-            return _status(args, cfg, syncer, index)
+            if args.verify and args.fix:
+                service.reconcile()
+                service.syncer.prune(service.index.doc_ids())  # type: ignore[union-attr]
+            return _print_status(service.status(verify=args.verify), args.json)
         finally:
-            index.close()
+            service.close()
+    except IndexBusy as exc:
+        print(f"{SERVE_RUNNING}\n  ({exc})", file=sys.stderr)
+        return 2
     except LlmKbError as exc:
         print(f"llm-kb: {exc}", file=sys.stderr)
         return 3 if isinstance(exc, PathRefused) else 2
@@ -114,33 +162,81 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
-def _status(args: argparse.Namespace, cfg: MachineConfig, syncer: Syncer, index: Index) -> int:
-    pending = syncer.state.pending()
-    info: dict[str, object] = {
-        "kb_root": str(cfg.kb_root),
-        "index_dir": str(cfg.index_dir),
-        "indexed": syncer.state.indexed_count(),
-        "pending": [{"path": s.path, "error": s.error} for s in pending],
-        "embedder": "reachable" if index.embedder_reachable() else "unreachable",
+def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:
+    if action == "install":
+        exe = default_exe(which)
+        return [
+            install(
+                exe=exe,
+                config_path=cfg_path.resolve(),
+                agents_dir=AGENTS_DIR,
+                log_dir=LOG_DIR,
+                run=mode_runner,
+            )
+        ]
+    if action == "uninstall":
+        return [uninstall(agents_dir=AGENTS_DIR, run=mode_runner)]
+    return status(url=local_url(cfg), agents_dir=AGENTS_DIR, run=mode_runner)
+
+
+def _search_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "query": args.query,
+        "k": args.k,
+        "project": args.project,
+        "scope": args.scope,
+        "cwd": os.getcwd(),
     }
-    report: VerifyReport | None = None
-    if args.verify:
-        if args.fix:
-            syncer.reconcile()
-            syncer.prune(index.doc_ids())
-        report = syncer.verify(index.doc_ids())
-        info["verify"] = asdict(report) | {"ok": report.ok}
-    if args.json:
+
+
+def _from_serve(cfg: MachineConfig, tool: str, tool_args: dict[str, Any]) -> dict[str, Any] | None:
+    """`serve`'s answer, or None when it is not running (the command then runs in-process)."""
+    try:
+        return anyio.run(lambda: call_serve(cfg, tool, tool_args))
+    except ToolError as exc:
+        raise LlmKbError(str(exc)) from exc
+    except ServeUnavailable:
+        return None
+
+
+def _open_service(cfg: MachineConfig) -> KbService:
+    index = open_index(cfg)
+    try:
+        return KbService(cfg, index)
+    except BaseException:
+        index.close()
+        raise
+
+
+def _print_search(result: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    for h in result["hits"]:
+        where = " > ".join(h["heading_path"])
+        freshness = "fresh" if h["fresh"] else "not indexed"
+        span = f"{h['path']}:{h['start_line']}-{h['end_line']}"
+        print(f"{span}  {where}  ({result['level']}, {freshness})")
+        print("    " + h["snippet"].replace("\n", "\n    "))
+
+
+def _print_status(info: dict[str, Any], as_json: bool) -> int:
+    """Prints a status (in-process or `serve`'s); exit 1 when a verify found differences."""
+    report = info.get("verify")
+    if as_json:
         print(json.dumps(info, ensure_ascii=False))
     else:
+        if "serve" in info:
+            print(f"serve {info['serve']}")
         print(f"kb_root {info['kb_root']}\nindex_dir {info['index_dir']}")
-        print(f"indexed {info['indexed']}, pending {len(pending)}")
-        for s in pending:
-            print(f"  pending {s.path}: {s.error}")
+        print(f"indexed {info['indexed']}, pending {len(info['pending'])}")
+        for p in info["pending"]:
+            print(f"  pending {p['path']}: {p['error']}")
         print(f"embedder: {info['embedder']}")
         if report is not None:
             print(
-                f"verify: {'ok' if report.ok else 'DIFFERENCES'} — in_sync {report.in_sync},"
-                f" stale {report.stale}, missing {report.missing}, orphaned {report.orphaned}"
+                f"verify: {'ok' if report['ok'] else 'DIFFERENCES'} — in_sync {report['in_sync']},"
+                f" stale {report['stale']}, missing {report['missing']},"
+                f" orphaned {report['orphaned']}"
             )
-    return 0 if report is None or report.ok else 1
+    return 0 if report is None or report["ok"] else 1

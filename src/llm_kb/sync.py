@@ -119,27 +119,30 @@ class Syncer:
         self.state.remove(rel)
         return "delete"
 
-    def reconcile(self) -> SyncReport:
-        """Every listed file synced; every indexed path no longer listed deleted."""
+    def reconcile(self, stop: threading.Event | None = None) -> SyncReport:
+        """Every listed file synced; every indexed path no longer listed deleted. `stop` ends it
+        between files (serve shutting down); the next reconcile picks up where it left off."""
         report = SyncReport()
         listed = list_kb_files(self.root, self.kb_cfg)
         for rel in listed:
+            if stop is not None and stop.is_set():
+                return report
             self._count(report, rel, self.sync_path(rel))
         for rel in sorted(self.state.all_paths() - set(listed)):
-            with self.lock(rel):
-                self._count(report, rel, self._delete(rel))
+            self._count(report, rel, self.forget(rel))
         return report
+
+    def forget(self, rel: str) -> SyncOutcome:
+        """Remove a path that is no longer a KB file (deleted, now excluded or ignored)."""
+        with self.lock(rel):
+            return self._delete(rel)
 
     def prune(self, indexed: set[str]) -> list[str]:
         """Delete documents the index holds that are no longer KB files: `reconcile` sees only the
         state table, so an index-only leftover (§7.6 `orphaned`) needs the index's own ids."""
         listed = set(list_kb_files(self.root, self.kb_cfg))
-        removed = []
-        for rel in sorted((indexed | self.state.all_paths()) - listed):
-            with self.lock(rel):
-                if self._delete(rel) == "delete":
-                    removed.append(rel)
-        return removed
+        gone = sorted((indexed | self.state.all_paths()) - listed)
+        return [rel for rel in gone if self.forget(rel) == "delete"]
 
     def _count(self, report: SyncReport, rel: str, outcome: SyncOutcome) -> None:
         if outcome == "upsert":

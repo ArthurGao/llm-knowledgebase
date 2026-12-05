@@ -7,7 +7,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from llm_kb.config import KbConfig, MachineConfig
+from llm_kb.config import KbConfig, MachineConfig, ProjectSettings
 from llm_kb.enumerate import list_kb_files, passes_rules
 from llm_kb.errors import InvalidQuery
 from llm_kb.grep import grep_files
@@ -57,10 +57,15 @@ class Searcher:
         project: str | None = None,
         scope: str | None = None,
         remote: bool = False,
+        boost: ProjectSettings | None = None,
     ) -> SearchResult:
+        """`boost`: the caller's project (§8) — its hits first; with `search_scope = "own"` and no
+        explicit `project`, only its own and global hits."""
         if not query.strip():
             raise InvalidQuery("empty query")
         k = max(1, min(k or self.settings.default_k, MAX_K))
+        own = boost.name if boost and boost.search_scope == "own" and not project else None
+        fetch = MAX_K if boost else k  # room to reorder or drop before cutting to k
         # One set of filters: sent to the index as `where`, applied to grepped files via classify.
         filters: dict[str, Any] = {
             key: value
@@ -72,24 +77,33 @@ class Searcher:
         def allowed(rel: str) -> bool:
             """Checked against the current rules: the index's metadata dates from the last sync."""
             meta = classify(rel, self.kb_cfg)
+            if own is not None and meta.scope != "global" and meta.project != own:
+                return False
             return all(getattr(meta, key) == value for key, value in filters.items()) and (
                 passes_rules(self.root, self.kb_cfg, rel)
             )
 
+        def finish(level: Literal["hybrid", "bm25", "grep"], hits: list[SearchHit]) -> SearchResult:
+            if boost is not None:  # stable: keeps relevance order inside each group
+                hits = sorted(
+                    hits, key=lambda h: classify(h.path, self.kb_cfg).project != boost.name
+                )
+            return SearchResult(level=level, hits=hits[:k])
+
         if self.settings.backend == "grep":
-            return self._grep_all(query, k, allowed)
+            return finish("grep", self._grep_all(query, fetch, allowed))
         mode: Literal["hybrid", "bm25"] = self.settings.backend
         if mode == "hybrid" and time.monotonic() < self._embedder_down_until:
             mode = "bm25"
         try:
             try:
-                raw = self.index.search(query, k=k, mode=mode, where=where)
+                raw = self.index.search(query, k=fetch, mode=mode, where=where)
             except EmbedderDown:
                 self._embedder_down_until = time.monotonic() + EMBEDDER_RETRY_S
                 mode = "bm25"
-                raw = self.index.search(query, k=k, mode=mode, where=where)
+                raw = self.index.search(query, k=fetch, mode=mode, where=where)
         except (IndexUnavailable, OSError):
-            return self._grep_all(query, k, allowed)
+            return finish("grep", self._grep_all(query, fetch, allowed))
 
         pending = {s.path for s in self.state.pending()}
         texts: dict[str, str | None] = {}  # one read and hash per file, however many chunks hit
@@ -107,17 +121,16 @@ class Searcher:
             self.root,
             sorted(p for p in pending | changed if allowed(p)),
             query,
-            k,
+            fetch,
             self.settings.snippet_chars,
             fresh=False,
         )
         merged = [h for pair in zip_longest(indexed, fresh) for h in pair if h is not None]
-        return SearchResult(level=mode, hits=merged[:k])
+        return finish(mode, merged)
 
-    def _grep_all(self, query: str, k: int, allowed: Callable[[str], bool]) -> SearchResult:
+    def _grep_all(self, query: str, k: int, allowed: Callable[[str], bool]) -> list[SearchHit]:
         files = [p for p in list_kb_files(self.root, self.kb_cfg) if allowed(p)]
-        hits = grep_files(self.root, files, query, k, self.settings.snippet_chars, fresh=True)
-        return SearchResult(level="grep", hits=hits)
+        return grep_files(self.root, files, query, k, self.settings.snippet_chars, fresh=True)
 
     def _current_text(self, rel: str) -> str | None:
         """The file's text when it still is what was indexed, else None."""

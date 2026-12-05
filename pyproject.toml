@@ -8,7 +8,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 # Retrieval is lite-rag, pinned by commit (design §3). Its chroma extra is the embedded backend.
 dependencies = [
+    "fastmcp==4.2.7",
     "lite-rag[chroma] @ git+https://github.com/ArthurGao/lite-rag@1b11598a3d6edb309ac1718e4d0f87d7ac38ff0d",
+    "tomlkit>=0.13",
 ]
 
 [project.scripts]

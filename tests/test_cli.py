@@ -1,13 +1,16 @@
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from conftest import DownEmbedder, MakeKb
+from conftest import DownEmbedder, MakeKb, running
 
 from llm_kb import cli
 from llm_kb.config import KbConfig, MachineConfig
 from llm_kb.index import Index
+from llm_kb.serve import build_app
+from llm_kb.service import KbService
 from llm_kb.state import StateDB
 from llm_kb.sync import Syncer
 
@@ -25,12 +28,14 @@ def setup(
     embedder: DownEmbedder,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    unused_tcp_port: int,
 ) -> tuple[Path, MachineConfig, DownEmbedder]:
     root = make_kb(dict(FILES))
     cfg = machine_config(root)
     cfg_file = tmp_path / "config.toml"
-    cfg_file.write_text(
-        f'kb_root = "{root}"\nindex_dir = "{cfg.index_dir}"\n[embedding]\ntokenizer = ""\n'
+    cfg_file.write_text(  # a port nothing listens on: never the owner's real serve on 8770
+        f'kb_root = "{root}"\nindex_dir = "{cfg.index_dir}"\n'
+        f'[local]\nport = {unused_tcp_port}\n[embedding]\ntokenizer = ""\n'
     )
     monkeypatch.setenv("LLM_KB_CONFIG", str(cfg_file))
     monkeypatch.setattr(cli, "open_index", lambda c: Index.open(c, embedder=embedder))
@@ -138,6 +143,7 @@ def test_verify_reports_each_kind(
     emb.down = True
     syncer.reconcile()
     assert [p for p, _ in syncer.verify(index.doc_ids()).pending] == ["new.md", "notes.md"]
+    index.close()  # the CLI is another opener of the same index
     assert cli.main(["status", "--verify"]) == 1
 
 
@@ -193,3 +199,141 @@ def test_cli_os_errors_exit_2_with_message(
         assert "notes.md" in capsys.readouterr().err
     finally:
         (root / "notes.md").chmod(0o644)
+
+
+def test_cli_serve_refuses_busy_index(
+    setup: tuple[Path, MachineConfig, DownEmbedder], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, cfg, embedder = setup
+    held = Index.open(cfg, embedder=embedder)
+    try:
+        assert cli.main(["serve"]) == 2
+    finally:
+        held.close()
+    assert "in use" in capsys.readouterr().err
+
+
+@pytest.fixture
+def busy(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+) -> Iterator[tuple[Path, MachineConfig, DownEmbedder]]:
+    """The index held by another process, as `serve` holds it."""
+    _, cfg, embedder = setup
+    assert cli.main(["index"]) == 0
+    held = Index.open(cfg, embedder=embedder)
+    yield setup
+    held.close()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["index"], ["snapshot", "export", "SNAP"], ["status", "--verify", "--fix"]],
+)
+def test_cli_index_refused_while_serve_runs(
+    busy: tuple[Path, MachineConfig, DownEmbedder],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    argv: list[str],
+) -> None:
+    capsys.readouterr()
+    argv = [str(tmp_path / "s.tar.gz") if a == "SNAP" else a for a in argv]
+    assert cli.main(argv) == 2
+    assert "llm-kb serve is running (it keeps the index current); stop it first" in (
+        capsys.readouterr().err
+    )
+    assert not (tmp_path / "s.tar.gz").exists()
+
+
+@pytest.fixture
+def serving(setup: tuple[Path, MachineConfig, DownEmbedder], tmp_path: Path) -> Iterator[KbService]:
+    """serve up on an ephemeral port, and the CLI's config pointing at it."""
+    root, cfg, embedder = setup
+    service = KbService(cfg, Index.open(cfg, embedder=embedder))
+    service.reconcile()
+    with running(build_app(service)) as url:
+        port = url.rsplit(":", 1)[1]
+        Path(os.environ["LLM_KB_CONFIG"]).write_text(
+            f'kb_root = "{root}"\nindex_dir = "{cfg.index_dir}"\n[local]\nport = {port}\n'
+        )
+        yield service
+    service.close()
+
+
+def test_cli_search_forwards_to_serve(
+    serving: KbService, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["search", "listener 8770", "--json"]) == 0  # in-process: index busy
+    out = json.loads(capsys.readouterr().out)
+    assert out["level"] == "hybrid"
+    assert out["hits"][0]["path"] == "global/machine/ports.md"
+
+
+def test_cli_status_from_serve(serving: KbService, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["status", "--verify", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["indexed"] == 2
+    assert out["verify"]["ok"] is True
+    assert out["serve"].startswith("http://127.0.0.1:")
+
+
+def test_cli_read_works_while_serve_runs(
+    busy: tuple[Path, MachineConfig, DownEmbedder], capsys: pytest.CaptureFixture[str]
+) -> None:
+    capsys.readouterr()
+    assert cli.main(["read", "notes.md"]) == 0
+    assert "zebra facts" in capsys.readouterr().out
+
+
+def test_cli_mode_files_then_search_without_install(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(cli, "mode_runner", fake_run)
+    monkeypatch.setattr(cli, "DESKTOP_CONFIG", tmp_path / "absent.json")
+    monkeypatch.setattr(cli, "which", lambda name: None)
+    assert cli.main(["mode", "files"]) == 0
+    assert 'mode = "files"' in Path(os.environ["LLM_KB_CONFIG"]).read_text()
+    assert [c[:3] for c in calls] == [["claude", "mcp", "remove"], ["codex", "mcp", "remove"]]
+    assert "claude: removed" in capsys.readouterr().out
+    assert cli.main(["mode", "search"]) == 2
+    assert "uv tool install --editable" in capsys.readouterr().err
+
+
+def test_cli_service_install_status_uninstall(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import plistlib
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def fake_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "state = running\n", "")
+
+    monkeypatch.setattr(cli, "mode_runner", fake_launchctl)
+    monkeypatch.setattr(cli, "AGENTS_DIR", tmp_path / "agents")
+    monkeypatch.setattr(cli, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(cli, "which", lambda name: "/opt/tools/llm-kb")
+    assert cli.main(["service", "install"]) == 0
+    plist = plistlib.loads((tmp_path / "agents/io.github.llm-kb.serve.plist").read_bytes())
+    config = str(Path(os.environ["LLM_KB_CONFIG"]))
+    assert plist["ProgramArguments"] == ["/opt/tools/llm-kb", "--config", config, "serve"]
+    assert cli.main(["service", "status"]) == 0
+    assert "launchd agent: loaded (state = running)" in capsys.readouterr().out
+    assert cli.main(["service", "uninstall"]) == 0
+    assert not (tmp_path / "agents/io.github.llm-kb.serve.plist").exists()
+    assert {c[1] for c in calls} == {"bootout", "bootstrap", "print"}

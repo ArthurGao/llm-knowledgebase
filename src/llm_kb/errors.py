@@ -15,3 +15,11 @@ class InvalidQuery(LlmKbError):
 
 class PathRefused(LlmKbError):
     """A path is outside the KB, excluded, or denied by policy."""
+
+
+class IndexBusy(LlmKbError):
+    """Another llm-kb process holds the index (only one process opens it, design §5)."""
+
+
+class ServeUnavailable(LlmKbError):
+    """`llm-kb serve` could not be reached or did not answer."""

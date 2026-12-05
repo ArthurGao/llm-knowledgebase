@@ -1,8 +1,14 @@
 """The only module that imports lite-rag (AGENTS.md rule 2): one kb on the embedded Chroma +
 SQLite backend, with the settings the design fixes (Global Constraints of the K1 plan)."""
 
+import contextlib
+import fcntl
+import os
 import sqlite3
+import threading
+from collections.abc import Iterator
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal
 
 from lite_rag.config import (
@@ -13,7 +19,7 @@ from lite_rag.config import (
     Settings,
     StoreConfig,
 )
-from lite_rag.embedding import Embedder, EmbeddingError, build_embedder
+from lite_rag.embedding import CachingEmbedder, Embedder, EmbeddingError, build_embedder
 from lite_rag.engine import RagEngine, RagRuntime
 from lite_rag.errors import KbNotFound, LiteRagError
 from lite_rag.stores.factory import migrate_store, open_store
@@ -21,7 +27,7 @@ from lite_rag.text import terms
 from lite_rag.types import Hit as Hit  # re-exported: callers never import lite-rag
 
 from llm_kb.config import MachineConfig
-from llm_kb.errors import LlmKbError
+from llm_kb.errors import IndexBusy, LlmKbError
 from llm_kb.paths import DocMeta
 
 NAMESPACE = "llm-kb"
@@ -62,36 +68,73 @@ def literag_settings(cfg: MachineConfig) -> Settings:
     )
 
 
+def _acquire(index_dir: Path) -> int:
+    """An exclusive lock on the index for this process: two Chroma clients on one store can
+    corrupt it, so a second llm-kb process gets IndexBusy instead of opening it. The lock file sits
+    beside the index, so a snapshot import can swap the directory while holding it."""
+    index_dir.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(index_dir.with_name(index_dir.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = os.pread(fd, 32, 0).decode(errors="replace").strip() or "unknown"
+        os.close(fd)
+        raise IndexBusy(f"{index_dir} is in use by another llm-kb process (pid {holder})") from None
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, str(os.getpid()).encode(), 0)
+    return fd
+
+
+@contextlib.contextmanager
+def index_lock(index_dir: Path) -> Iterator[None]:
+    """Hold the index without opening it (snapshot export and import)."""
+    fd = _acquire(index_dir)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
 class Index:
-    def __init__(self, runtime: RagRuntime) -> None:
+    def __init__(self, runtime: RagRuntime, lock_fd: int) -> None:
         self._runtime = runtime
         self._engine: RagEngine = runtime.engine(NAMESPACE)
+        self._lock_fd = lock_fd
+        self._closed = False
+        # serve calls the index from tool threads, the watcher and reconcile at once; lite-rag's
+        # store is not documented as thread-safe, so one call runs at a time.
+        self._calls = threading.RLock()
 
     @classmethod
     def open(cls, cfg: MachineConfig, *, embedder: Embedder | None = None) -> "Index":
-        settings = literag_settings(cfg)
-        migrate_store(settings.store, None)  # idempotent: creates or upgrades the index
-        store = open_store(settings.store, None, lineage=False)
-        try:
+        with contextlib.ExitStack() as undo:  # on any failure: close what was opened, in reverse
+            lock_fd = _acquire(cfg.index_dir)
+            undo.callback(os.close, lock_fd)  # closing the descriptor releases the flock
+            cfg.index_dir.mkdir(parents=True, exist_ok=True)
+            settings = literag_settings(cfg)
+            migrate_store(settings.store, None)  # idempotent: creates or upgrades the index
+            store = open_store(settings.store, None, lineage=False)
+            undo.callback(store.close)
             emb = embedder or build_embedder(settings.embedding, cache=store)
-            return cls(RagRuntime(settings, store, emb))
-        except BaseException:
-            store.close()
-            raise
+            index = cls(RagRuntime(settings, store, emb), lock_fd)
+            undo.pop_all()
+            return index
 
     def upsert(self, rel: str, title: str, text: str, meta: DocMeta) -> None:
-        try:
-            self._engine.upsert_text(KB, rel, title, text, metadata=asdict(meta), source=rel)
-        except EmbeddingError as exc:
-            raise EmbedderDown(str(exc)) from exc
-        except (LiteRagError, sqlite3.Error) as exc:
-            raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
+        with self._calls:
+            try:
+                self._engine.upsert_text(KB, rel, title, text, metadata=asdict(meta), source=rel)
+            except EmbeddingError as exc:
+                raise EmbedderDown(str(exc)) from exc
+            except (LiteRagError, sqlite3.Error) as exc:
+                raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
 
     def delete(self, rel: str) -> None:
-        try:
-            self._engine.delete(KB, rel)
-        except (LiteRagError, sqlite3.Error) as exc:
-            raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
+        with self._calls:
+            try:
+                self._engine.delete(KB, rel)
+            except (LiteRagError, sqlite3.Error) as exc:
+                raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
 
     def search(
         self,
@@ -101,28 +144,41 @@ class Index:
         mode: Literal["hybrid", "bm25"],
         where: dict[str, Any] | None,
     ) -> list[Hit]:
-        try:
-            return self._engine.search(KB, query, top_k=k, mode=mode, rerank=False, where=where)
-        except KbNotFound:
-            return []  # nothing indexed yet
-        except EmbeddingError as exc:
-            raise EmbedderDown(str(exc)) from exc
-        except (LiteRagError, sqlite3.Error) as exc:
-            raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
+        with self._calls:
+            try:
+                return self._engine.search(KB, query, top_k=k, mode=mode, rerank=False, where=where)
+            except KbNotFound:
+                return []  # nothing indexed yet
+            except EmbeddingError as exc:
+                raise EmbedderDown(str(exc)) from exc
+            except (LiteRagError, sqlite3.Error) as exc:
+                raise IndexUnavailable(str(exc) or type(exc).__name__) from exc
 
     def doc_ids(self) -> set[str]:
         """Every document lite-rag holds. lite-rag has no public listing: this is the one use of a
         private name (`_ref`), kept here and pinned by test_index_doc_ids_matches_upserts."""
-        ref = self._engine._ref(KB)
-        return {d.doc_id for d in self._runtime.store.documents(ref)}
+        with self._calls:
+            ref = self._engine._ref(KB)
+            return {d.doc_id for d in self._runtime.store.documents(ref)}
 
     def embedder_reachable(self) -> bool:
+        """Asks the embedding service itself: lite-rag's vector cache would answer a repeated
+        probe without it. The probe touches no store, so it needs no lock."""
+        emb = self._runtime.embedder
+        probe = emb.inner if isinstance(emb, CachingEmbedder) else emb
         try:
-            self._runtime.embedder.embed_query("ping")
+            probe.embed_query("ping")
         except EmbeddingError:
             return False
         return True
 
     def close(self) -> None:
-        self._engine.close()
-        self._runtime.close()
+        with self._calls:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._engine.close()
+                self._runtime.close()
+            finally:
+                os.close(self._lock_fd)

@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from conftest import DownEmbedder, MakeKb
 
-from llm_kb.config import KbConfig, MachineConfig, RemotePolicy, ScopeRule
+from llm_kb.config import KbConfig, MachineConfig, ProjectSettings, RemotePolicy, ScopeRule
 from llm_kb.errors import InvalidQuery
 from llm_kb.grep import grep_files
 from llm_kb.index import EmbedderDown, Index, IndexUnavailable
@@ -227,3 +227,23 @@ def test_grep_splits_chinese_query_into_words(tmp_path: Path) -> None:
     (tmp_path / "zh.md").write_text("# 机器\n\n端口的配置写在这里\n")
     hits = grep_files(tmp_path, ["zh.md"], "端口配置", k=5, snippet_chars=300, fresh=True)
     assert [(h.path, h.start_line) for h in hits] == [("zh.md", 1)]
+
+
+def test_search_boost_ranks_own_project_first(env: Env) -> None:
+    beta = ProjectSettings(name="beta", paths=[])
+    paths = [h.path for h in env.search("deploy notes", boost=beta).hits]
+    assert paths[0] == "projects/beta/README.md"
+    assert "projects/alpha/README.md" in paths
+
+
+def test_search_own_scope_keeps_global_and_own(env: Env) -> None:
+    beta = ProjectSettings(name="beta", paths=[], search_scope="own")
+    paths = {h.path for h in env.search("deploy notes here static pages", boost=beta).hits}
+    assert "projects/beta/README.md" in paths
+    assert paths <= {"projects/beta/README.md", "global/guide.md", "global/machine/ports.md"}
+
+
+def test_search_explicit_project_overrides_own_scope(env: Env) -> None:
+    beta = ProjectSettings(name="beta", paths=[], search_scope="own")
+    paths = {h.path for h in env.search("deploy notes", project="alpha", boost=beta).hits}
+    assert paths == {"projects/alpha/README.md"}

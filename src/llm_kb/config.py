@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from llm_kb.errors import ConfigError
 
@@ -84,9 +84,24 @@ class EmbeddingSettings(_Strict):
     tokenizer: str | None = None
 
 
+class ProjectSettings(_Strict):
+    """A project's repositories on this machine: a client working inside one gets that project's
+    hits ranked first (design §8)."""
+
+    name: str
+    paths: list[Path]
+    search_scope: Literal["all", "own"] = "all"
+
+    @field_validator("paths")
+    @classmethod
+    def _absolute(cls, paths: list[Path]) -> list[Path]:
+        return [p.expanduser().resolve() for p in paths]
+
+
 class MachineConfig(_Strict):
     kb_root: Path
     index_dir: Path
+    projects: list[ProjectSettings] = []
     local: LocalSettings = LocalSettings()
     remote: RemoteSettings = RemoteSettings()
     search: SearchSettings = SearchSettings()
@@ -116,11 +131,16 @@ def load_kb_config(kb_root: Path) -> KbConfig:
     return _validate(KbConfig, path)
 
 
-def load_machine_config(path: Path | None = None) -> MachineConfig:
-    """This machine's deployment: `path`, else `$LLM_KB_CONFIG`, else the default location."""
+def machine_config_path(path: Path | None = None) -> Path:
+    """`path`, else `$LLM_KB_CONFIG`, else the default location."""
     if path is None:
         path = Path(os.environ.get("LLM_KB_CONFIG") or DEFAULT_MACHINE_CONFIG)
-    path = path.expanduser()
+    return path.expanduser()
+
+
+def load_machine_config(path: Path | None = None) -> MachineConfig:
+    """This machine's deployment: `path`, else `$LLM_KB_CONFIG`, else the default location."""
+    path = machine_config_path(path)
     if not path.exists():
         raise ConfigError(f"{path}: machine config not found")
     cfg = _validate(MachineConfig, path)
@@ -134,3 +154,14 @@ def load_machine_config(path: Path | None = None) -> MachineConfig:
             "the index must live outside the KB (design §7.5)"
         )
     return cfg.model_copy(update={"kb_root": kb_root, "index_dir": index_dir})
+
+
+def project_for_cwd(cfg: MachineConfig, cwd: Path) -> ProjectSettings | None:
+    """The project whose repository contains `cwd`; the deepest repository path wins."""
+    here = cwd.expanduser().resolve()
+    best: tuple[int, ProjectSettings] | None = None
+    for project in cfg.projects:
+        for path in project.paths:
+            if here.is_relative_to(path) and (best is None or len(path.parts) > best[0]):
+                best = (len(path.parts), project)
+    return best[1] if best else None

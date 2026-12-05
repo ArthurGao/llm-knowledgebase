@@ -430,10 +430,10 @@ Each stage closes with tests green, /simplify and a Codex review, as in the othe
 | --- | --- | --- |
 | K0 | Repo skeleton (uv, ruff, mypy, pytest, CI), this design, project KB page | CI green |
 | K1 | Config loading (both files), enumeration, sync into lite-rag with per-path outcomes and locks, pending list, fallback ladder, `llm-kb index / search / read / status` CLI (in-process) | search on the owner's KB returns path + lines; embedder-down test shows grep-merged fresh content and no stale hit; deleted and tracked-then-ignored files leave the index; `status --verify` exits 0 on the owner's KB; a snapshot exported on one index and imported into an empty one gives identical search results |
-| K2 | `llm-kb serve` local listener, MCP read tools, stdio proxy with grep fallback, `llm-kb mode`, adoption commit (§15) | Claude Code, Codex, Claude Desktop use `kb_search`; files mode restores today's behaviour |
+| K2 | `llm-kb serve` local listener, MCP read tools, stdio proxy with grep fallback, `llm-kb mode`, launchd agent for the local `serve` (moved from K5 by the owner 2026-12-05), adoption commit (§15) | Claude Code, Codex, Claude Desktop use `kb_search`; files mode restores today's behaviour |
 | K3 | Evaluation (§14) | numbers recorded in the KB; default mode decided |
 | K4 | Write tools, checks, journal, `llm-kb writes` | refusal cases pinned by tests; a write is searchable within seconds |
-| K5 | Remote listener, bearer auth, visibility enforcement, launchd + `kb-host.sh`, cloudflared recipe | Claude web and phone search and write through the tunnel; denied areas unreachable remotely (tests + a live check) |
+| K5 | Remote listener, bearer auth, visibility enforcement, `kb-host.sh` (remote listener + tunnel at login), cloudflared recipe | Claude web and phone search and write through the tunnel; denied areas unreachable remotely (tests + a live check) |
 | K6 | OAuth (FastMCP proxy, GitHub, allowlist), metadata tests; off by default | tests green; one live Claude connector login |
 | K7 | Optional auto-retrieval hook; generic-user docs; first release wheel | install from the wheel on a clean user path works |
 

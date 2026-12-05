@@ -1,0 +1,108 @@
+import os
+import plistlib
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from llm_kb.launchd import LABEL, install, plist_for, status, uninstall
+
+EXE = "/Users/someone/.local/bin/llm-kb"
+DOMAIN = f"gui/{os.getuid()}"
+
+
+class FakeLaunchctl:
+    def __init__(self, loaded: bool = False) -> None:
+        self.calls: list[list[str]] = []
+        self.loaded = loaded
+
+    def __call__(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        verb = args[1]
+        if verb == "bootout":
+            was, self.loaded = self.loaded, False
+            return subprocess.CompletedProcess(args, 0 if was else 3, "", "No such process")
+        if verb == "bootstrap":
+            self.loaded = True
+        if verb == "print" and not self.loaded:
+            return subprocess.CompletedProcess(args, 113, "", "Could not find service")
+        return subprocess.CompletedProcess(args, 0, "state = running\n", "")
+
+
+@pytest.fixture
+def dirs(tmp_path: Path) -> dict[str, Path]:
+    return {
+        "config_path": tmp_path / "config.toml",
+        "agents_dir": tmp_path / "LaunchAgents",
+        "log_dir": tmp_path / "Logs/llm-kb",
+    }
+
+
+def test_plist_contents(tmp_path: Path) -> None:
+    plist = plist_for(EXE, tmp_path / "config.toml", tmp_path / "logs")
+    assert plist["Label"] == LABEL == "io.github.llm-kb.serve"
+    assert plist["ProgramArguments"] == [EXE, "--config", str(tmp_path / "config.toml"), "serve"]
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert (
+        plist["StandardOutPath"] == plist["StandardErrorPath"] == str(tmp_path / "logs/serve.log")
+    )
+    assert plist["EnvironmentVariables"] == {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    }
+
+
+def test_install_bootstraps_and_is_idempotent(dirs: dict[str, Path]) -> None:
+    run = FakeLaunchctl()
+    install(exe=EXE, run=run, **dirs)
+    install(exe=EXE, run=run, **dirs)
+    plist_path = dirs["agents_dir"] / f"{LABEL}.plist"
+    assert [c[1] for c in run.calls] == ["bootout", "bootstrap", "bootout", "bootstrap"]
+    assert run.calls[1] == ["launchctl", "bootstrap", DOMAIN, str(plist_path)]
+    assert run.calls[0] == ["launchctl", "bootout", f"{DOMAIN}/{LABEL}"]
+    assert list(dirs["agents_dir"].iterdir()) == [plist_path]
+    assert plistlib.loads(plist_path.read_bytes())["ProgramArguments"][0] == EXE
+    assert dirs["log_dir"].is_dir()
+
+
+def test_install_reports_bootstrap_failure(dirs: dict[str, Path]) -> None:
+    def failing(args: list[str]) -> subprocess.CompletedProcess[str]:
+        code = 5 if args[1] == "bootstrap" else 0
+        return subprocess.CompletedProcess(args, code, "", "Input/output error")
+
+    from llm_kb.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="Input/output error"):
+        install(exe=EXE, run=failing, **dirs)
+
+
+def test_uninstall_removes_plist(dirs: dict[str, Path]) -> None:
+    run = FakeLaunchctl()
+    install(exe=EXE, run=run, **dirs)
+    uninstall(agents_dir=dirs["agents_dir"], run=run)
+    assert not (dirs["agents_dir"] / f"{LABEL}.plist").exists()
+    assert run.calls[-1] == ["launchctl", "bootout", f"{DOMAIN}/{LABEL}"]
+    uninstall(agents_dir=dirs["agents_dir"], run=run)  # not installed: still fine
+
+
+def test_status_reports_agent_and_health(dirs: dict[str, Path], unused_tcp_port: int) -> None:
+    run = FakeLaunchctl()
+    url = f"http://127.0.0.1:{unused_tcp_port}"
+    assert status(url=url, agents_dir=dirs["agents_dir"], run=run) == [
+        "launchd agent: not installed",
+        f"serve: not answering at {url}",
+    ]
+    install(exe=EXE, run=run, **dirs)
+    assert status(url=url, agents_dir=dirs["agents_dir"], run=run)[0] == (
+        "launchd agent: loaded (state = running)"
+    )
+
+
+def test_status_installed_but_not_loaded(dirs: dict[str, Path], unused_tcp_port: int) -> None:
+    run = FakeLaunchctl()
+    install(exe=EXE, run=run, **dirs)
+    run(["launchctl", "bootout", f"{DOMAIN}/{LABEL}"])  # stopped by hand
+    lines = status(
+        url=f"http://127.0.0.1:{unused_tcp_port}", agents_dir=dirs["agents_dir"], run=run
+    )
+    assert lines[0] == "launchd agent: installed, not loaded"
