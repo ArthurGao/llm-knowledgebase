@@ -7,7 +7,7 @@ from llm_kb.config import KbConfig
 from llm_kb.enumerate import is_kb_file
 from llm_kb.errors import LlmKbError, PathRefused
 from llm_kb.hits import heading
-from llm_kb.paths import classify, resolve_inside, sha256_hex
+from llm_kb.paths import classify, exact_names, resolve_inside, sha256_hex
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def read_lines(
     remote: bool = False,
 ) -> ReadResult:
     real = resolve_inside(root, rel)
-    if real is None or not is_kb_file(root, kb_cfg, rel):
+    if real is None or not is_kb_file(root, kb_cfg, rel) or not exact_names(root, rel):
         raise PathRefused(f"{rel}: not a file of this knowledge base")
     if remote and not classify(rel, kb_cfg).remote_visible:
         raise PathRefused(f"{rel}: not readable remotely")

@@ -33,6 +33,7 @@ from llm_kb.snapshot import export_snapshot, import_snapshot
 from llm_kb.stdio_front import build_front, call_serve
 from llm_kb.write import uncommitted_writes
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 mode_runner = run_command  # tests replace the client CLIs here
 
 
@@ -129,7 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "writes":
             for e in uncommitted_writes(cfg.kb_root, journal_path(cfg)):
                 who = f"{e['client'] or 'unknown'}, {e['listener']}"
-                print(f"{e['time']}  {e['tool']}  {e['path']}  {e['reason']}  ({who})")
+                line = f"{e['time']}  {e['tool']}  {e['path']}  {e['reason']}  ({who})"
+                print(_printable(line))
             return 0
         kb_cfg = load_kb_config(cfg.kb_root)
         if args.cmd == "read":
@@ -219,6 +221,12 @@ def _eval(args: argparse.Namespace, cfg: MachineConfig) -> int:
     if args.out:
         args.out.write_text(text, encoding="utf-8")
     return 0
+
+
+def _printable(text: str) -> str:
+    """Client-supplied text with control characters escaped: a reason or client name must not
+    drive the owner's terminal (escape sequences)."""
+    return CONTROL.sub(lambda m: repr(m.group())[1:-1], text)
 
 
 def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:

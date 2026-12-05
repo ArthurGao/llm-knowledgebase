@@ -2,7 +2,9 @@
 relative path becomes a file on disk."""
 
 import hashlib
+import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -78,3 +80,30 @@ def resolve_inside(root: Path, rel: str) -> Path | None:
 def sha256_hex(data: bytes) -> str:
     """The file hash the state table, search and read compare (one definition, §7.3)."""
     return hashlib.sha256(data).hexdigest()
+
+
+def _fold(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def case_twin(entries: list[str], name: str) -> str | None:
+    """The entry `name` would land on when it differs only in case or Unicode form (macOS file
+    systems treat those as one name), else None. Path policy compares names exactly, so such a
+    name must never reach a file: "GLOBAL/machine/x.md" would pass a "global/machine/**" deny."""
+    if name in entries:
+        return None
+    folded = _fold(name)
+    return next((e for e in entries if _fold(e) == folded), None)
+
+
+def exact_names(root: Path, rel: str) -> bool:
+    """Every component of `rel` is spelled as on disk (see case_twin)."""
+    here = root
+    for part in PurePosixPath(rel).parts:
+        try:
+            if case_twin(os.listdir(here), part) is not None:
+                return False
+        except OSError:
+            return False
+        here = here / part
+    return True

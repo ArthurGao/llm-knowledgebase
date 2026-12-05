@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 from llm_kb.config import KbConfig
 from llm_kb.enumerate import is_git_ignored, is_kb_file, run_git
 from llm_kb.errors import PathRefused, WriteRefused
-from llm_kb.paths import matches_any, sha256_hex
+from llm_kb.paths import case_twin, matches_any, sha256_hex
 
 SECRET_HINT = "keep secrets out of the knowledge base (credentials belong in a gitignored file)"
 
@@ -253,6 +253,7 @@ class Writer:
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             for part in dirs:
+                _refuse_case_twin(fd, part, rel)
                 try:
                     nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 except FileNotFoundError:
@@ -267,6 +268,7 @@ class Writer:
                     raise
                 os.close(fd)
                 fd = nxt
+            _refuse_case_twin(fd, name, rel)
             yield fd, name
         finally:
             os.close(fd)
@@ -299,6 +301,15 @@ class Writer:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         self.after_write(rel)  # searchable now, not at the watcher's next pass
         return WriteResult(rel, after)
+
+
+def _refuse_case_twin(dfd: int, part: str, rel: str) -> None:
+    twin = case_twin(os.listdir(dfd), part)
+    if twin is not None:
+        raise PathRefused(
+            f"{rel}: {part!r} differs only in case or Unicode form from {twin!r}: "
+            "spell it as on disk"
+        )
 
 
 def _read_at(dfd: int, name: str, rel: str) -> tuple[bytes, int]:

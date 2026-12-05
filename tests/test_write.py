@@ -347,3 +347,37 @@ def test_create_survives_another_create_making_the_same_new_directory(
     monkeypatch.setattr(os, "mkdir", racer_wins)
     service.create("projects/delta/README.md", "# Delta\n", "r")
     assert (service.root / "projects/delta/README.md").read_text() == "# Delta\n"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "GLOBAL/machine/ports.md",
+        "global/Machine/ports.md",
+        "global/machine/PORTS.md",
+        "Writing-Guide.md",
+    ],
+)
+def test_remote_writes_refuse_a_case_variant_of_a_denied_path(
+    service: KbService, path: str
+) -> None:
+    """On a case-insensitive file system the variant names the denied file, while the policy
+    globs compare names exactly."""
+    before = (service.root / "global/machine/ports.md").read_text()
+    with pytest.raises(PathRefused):
+        service.edit(path, "8770 is the listener.", "x", "r", remote=True)
+    with pytest.raises(PathRefused):
+        service.create(path, "# x\n", "r", remote=True)
+    assert (service.root / "global/machine/ports.md").read_text() == before
+
+
+def test_create_refuses_a_name_differing_only_in_case_from_an_existing_one(
+    service: KbService,
+) -> None:
+    with pytest.raises(PathRefused, match="differs only in case"):
+        service.create("Projects/alpha/new.md", "# x\n", "r")
+
+
+def test_read_refuses_a_case_variant(service: KbService) -> None:
+    with pytest.raises(PathRefused):
+        service.read("GLOBAL/machine/ports.md")

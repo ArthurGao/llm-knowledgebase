@@ -380,3 +380,19 @@ def test_cli_writes_lists_uncommitted_tool_writes(
     assert cli.main(["writes"]) == 0
     out = capsys.readouterr().out
     assert "kb_create  global/new.md  a new page  (claude-desktop, local)" in out
+
+
+def test_cli_writes_escapes_control_characters(
+    setup: tuple[Path, MachineConfig, DownEmbedder], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, cfg, embedder = setup
+    service = KbService(cfg, Index.open(cfg, embedder=embedder))
+    try:
+        service.create("global/esc.md", "# E\n", "clear\x1b[2J screen", client="evil\x07")
+    finally:
+        service.close()
+    capsys.readouterr()
+    assert cli.main(["writes"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out
+    assert "clear\\x1b[2J screen" in out

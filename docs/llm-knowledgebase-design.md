@@ -365,7 +365,13 @@ As built (K4, 2026-12-06; `llm_kb.write`), the builder's calls:
   (§6.1); a local client may edit any KB page, as it could with its own file tools.
 - `kb_note` names notes `<inbox>/<date>-<slug>.md` and never overwrites (`-2`, `-3` …); the
   owner's inbox is gitignored, so notes are not indexed (they are for filing, §15).
+- Path policy compares names exactly, and macOS file systems do not: `GLOBAL/machine/ports.md`
+  reaches `global/machine/ports.md` without matching `global/machine/**`. A write or `kb_read`
+  whose path differs from the names on disk only in case or Unicode form is refused (each
+  component is checked against its directory's listing; security review, 2026-12-06).
 - `client` is what the caller says it is (optional); `listener` comes from the listener.
+  `llm-kb writes` escapes control characters in what it prints, so a client's `reason` cannot
+  send escape sequences to the owner's terminal.
 - The stdio front forwards writes to serve; when serve cannot be reached it writes the files
   itself (journaled; serve's watcher indexes them later). When serve took the call and then
   failed to answer, the write is **not** repeated: the client gets an error telling it to check
