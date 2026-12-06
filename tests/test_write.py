@@ -10,7 +10,8 @@ from llm_kb import write as write_mod
 from llm_kb.config import MachineConfig
 from llm_kb.errors import PathRefused, WriteRefused
 from llm_kb.index import Index
-from llm_kb.service import KbService
+from llm_kb.paths import sha256_hex
+from llm_kb.service import KbService, trash_path
 from llm_kb.write import find_secret
 
 MachineCfg = Callable[..., MachineConfig]
@@ -381,3 +382,107 @@ def test_create_refuses_a_name_differing_only_in_case_from_an_existing_one(
 def test_read_refuses_a_case_variant(service: KbService) -> None:
     with pytest.raises(PathRefused):
         service.read("GLOBAL/machine/ports.md")
+
+
+# ---------------------------------------------------------------- delete (notes only)
+
+NOTES_TOML = KB_TOML.replace('inbox = "inbox/"', 'inbox = "notes/"')
+NOTE = "---\nsource: llm-kb\n---\n\n# Phone test\n\nwritten from the zanzibar phone\n"
+
+
+@pytest.fixture
+def notes_service(
+    make_kb: MakeKb, machine_config: MachineCfg, embedder: DownEmbedder
+) -> Iterator[KbService]:
+    files = dict(FILES) | {
+        "notes/README.md": "# Notes\n",
+        "notes/2026-12-06-phone-test.md": NOTE,
+    }
+    root = make_kb(files, kb_toml=NOTES_TOML)
+    cfg = machine_config(root)
+    svc = KbService(cfg, Index.open(cfg, embedder=embedder))
+    svc.reconcile()
+    yield svc
+    svc.close()
+
+
+def trash(svc: KbService) -> list[Path]:
+    return sorted(trash_path(svc.cfg).iterdir())
+
+
+def test_delete_moves_a_note_to_the_trash_and_out_of_search(notes_service: KbService) -> None:
+    rel = "notes/2026-12-06-phone-test.md"
+    assert any(h["path"] == rel for h in notes_service.search("zanzibar phone", k=20)["hits"])
+    out = notes_service.delete(rel, "test note", client="test")
+    assert not (notes_service.root / rel).exists()
+    [kept] = trash(notes_service)
+    assert kept.read_text() == NOTE  # recoverable whether or not git has it
+    assert kept.name.endswith("notes__2026-12-06-phone-test.md")
+    assert oct(kept.stat().st_mode & 0o777) == "0o600"
+    assert out["path"] == rel
+    assert out["trash"] == str(kept)
+    assert not any(h["path"] == rel for h in notes_service.search("zanzibar phone", k=20)["hits"])
+    entry = journal(notes_service)[-1]
+    assert (entry["tool"], entry["path"], entry["listener"]) == ("kb_delete", rel, "local")
+    assert entry["before"] == sha256_hex(NOTE.encode()) and entry["after"] is None
+
+
+def test_delete_shows_in_uncommitted_writes(notes_service: KbService) -> None:
+    rel = "notes/2026-12-06-phone-test.md"
+    notes_service.delete(rel, "test note")
+    pending = write_mod.uncommitted_writes(notes_service.root, notes_service.writer.journal)
+    assert [(e["tool"], e["path"]) for e in pending] == [("kb_delete", rel)]
+
+
+@pytest.mark.parametrize(
+    ("rel", "why"),
+    [
+        ("projects/alpha/runbook.md", "only notes"),
+        ("notes/README.md", "only notes"),
+        ("notes/missing.md", "not a file"),
+        ("NOTES/2026-12-06-phone-test.md", "only notes"),
+    ],
+)
+def test_delete_refuses_anything_but_a_note(notes_service: KbService, rel: str, why: str) -> None:
+    with pytest.raises(PathRefused, match=why):
+        notes_service.delete(rel, "nope")
+    assert (notes_service.root / "projects/alpha/runbook.md").exists()
+    assert (notes_service.root / "notes/2026-12-06-phone-test.md").exists()
+    assert not trash_path(notes_service.cfg).exists()
+
+
+def test_delete_remote_follows_the_remote_write_rules(notes_service: KbService) -> None:
+    rel = "notes/2026-12-06-phone-test.md"
+    notes_service.kb_cfg = notes_service.kb_cfg.model_copy(
+        update={"remote": notes_service.kb_cfg.remote.model_copy(update={"writes": False})}
+    )
+    with pytest.raises(PathRefused, match="read-only for remote"):
+        notes_service.delete(rel, "nope", remote=True)
+    assert (notes_service.root / rel).exists()
+    notes_service.kb_cfg = notes_service.kb_cfg.model_copy(
+        update={"remote": notes_service.kb_cfg.remote.model_copy(update={"writes": True})}
+    )
+    notes_service.delete(rel, "phone", remote=True)
+    assert not (notes_service.root / rel).exists()
+    assert journal(notes_service)[-1]["listener"] == "remote"
+
+
+def test_delete_refuses_a_note_an_editor_saved_meanwhile(
+    notes_service: KbService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = "notes/2026-12-06-phone-test.md"
+    newer = NOTE + "\na line the owner just typed\n"
+
+    def editor_saves() -> None:
+        (notes_service.root / rel).write_text(newer)
+
+    monkeypatch.setattr(write_mod, "_before_replace", editor_saves)
+    with pytest.raises(WriteRefused, match="changed while"):
+        notes_service.delete(rel, "test note")
+    assert (notes_service.root / rel).read_text() == newer  # nothing the owner typed is lost
+    assert not [e for e in journal_or_empty(notes_service) if e["tool"] == "kb_delete"]
+
+
+def journal_or_empty(svc: KbService) -> list[dict[str, object]]:
+    path = svc.cfg.index_dir.with_name("writes.log")
+    return journal(svc) if path.exists() else []

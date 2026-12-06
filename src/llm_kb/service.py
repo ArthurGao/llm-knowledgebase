@@ -29,6 +29,11 @@ def journal_path(cfg: MachineConfig) -> Path:
     return cfg.index_dir.with_name("writes.log")
 
 
+def trash_path(cfg: MachineConfig) -> Path:
+    """Where kb_delete keeps each deleted note, beside the journal (never in the KB)."""
+    return cfg.index_dir.with_name("trash")
+
+
 class _NoIndex:
     """Stands in for the index when there is none: the grep backend never calls it."""
 
@@ -67,6 +72,7 @@ class KbService:
             self.root,
             lambda: self.kb_cfg,
             journal_path(cfg),
+            trash_path(cfg),
             self.syncer.lock,
             self._after_write,
         )
@@ -163,6 +169,11 @@ class KbService:
                 title, content, suggested_target=suggested_target, client=client, remote=remote
             )
         )
+
+    def delete(
+        self, path: str, reason: str, client: str | None = None, *, remote: bool = False
+    ) -> dict[str, Any]:
+        return asdict(self.writer.delete(path, reason, client=client, remote=remote))
 
     def list(self, path_prefix: str = "", *, remote: bool = False) -> dict[str, Any]:
         paths = [

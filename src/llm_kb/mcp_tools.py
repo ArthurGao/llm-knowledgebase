@@ -62,6 +62,8 @@ class KbTools(Protocol):
         client: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def delete(self, path: str, reason: str, client: str | None = None) -> dict[str, Any]: ...
+
 
 def _tool_errors[T](call: Callable[[], T]) -> T:
     """A refusal or bad input reaches the client as a tool error with its message."""
@@ -141,8 +143,15 @@ def build_mcp(service: KbTools) -> FastMCP:
         suggested_target: str | None = None,
         client: str | None = None,
     ) -> dict[str, Any]:
-        """Leave a note in the knowledge base's inbox for the owner to file later, when you are
-        not sure where something belongs; `suggested_target` is the page you would put it in."""
+        """Leave a short note in the knowledge base's notes folder (`[write] inbox`), when you are
+        not sure which page something belongs in; `suggested_target` is the page you would put
+        it in. Never put keys, passwords or customer material in a note."""
         return _tool_errors(lambda: service.note(title, content, suggested_target, client))
+
+    @mcp.tool(annotations=CHANGES)
+    def kb_delete(path: str, reason: str, client: str | None = None) -> dict[str, Any]:
+        """Delete a note from the notes folder (only notes: pages are never deleted). The note is
+        kept in the owner's trash, so a mistaken delete can be undone."""
+        return _tool_errors(lambda: service.delete(path, reason, client))
 
     return mcp

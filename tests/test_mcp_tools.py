@@ -58,13 +58,14 @@ async def test_read_tools_are_read_only_and_write_tools_are_not(service: KbServi
     async with Client(build_mcp(service)) as client:
         tools = {t.name: t.annotations for t in await client.list_tools()}
     reads = {"kb_search", "kb_read", "kb_list", "kb_guidelines"}
-    writes = {"kb_edit", "kb_create", "kb_note"}
+    writes = {"kb_edit", "kb_create", "kb_note", "kb_delete"}
     assert set(tools) == reads | writes
     assert all(tools[n].read_only_hint for n in reads)
     # no readOnlyHint: clients ask the user to confirm each write (design §9)
     assert all(tools[n].read_only_hint is False for n in writes)
     assert tools["kb_edit"].destructive_hint is True
     assert tools["kb_create"].destructive_hint is False
+    assert tools["kb_delete"].destructive_hint is True
 
 
 async def test_kb_edit_and_create_over_mcp(service: KbService) -> None:

@@ -248,3 +248,28 @@ async def test_remote_writes_never_probe_read_denied_paths(
     assert str(refused.value) == f"{args['path']}: not readable remotely"
     assert note.read_text() == "# Note\n\nguess what\n"
     assert not (service.root / "inbox/missing.md").exists()
+
+
+@pytest.mark.anyio
+async def test_remote_kb_delete_removes_a_note_and_nothing_else(
+    make_kb: MakeKb, machine_config: MachineCfg, embedder: DownEmbedder
+) -> None:
+    toml = KB_TOML.replace('inbox = "inbox/"', 'inbox = "notes/"')
+    files = dict(FILES) | {"notes/2026-12-06-zebra.md": "# Zebra note\n\nzebra from the phone\n"}
+    root = make_kb(files, kb_toml=toml)
+    cfg = machine_config(root)
+    service = KbService(cfg, Index.open(cfg, embedder=embedder))
+    service.reconcile()
+    with running(build_remote_app(service, token=BEARER)) as url:
+        async with Client(f"{url}/mcp", auth=BEARER) as client:
+            for denied in ["global/practice.md", "global/machine/ports.md"]:
+                with pytest.raises(ToolError, match=r"only notes|denied to remote writes"):
+                    await client.call_tool("kb_delete", {"path": denied, "reason": "x"})
+            out = await client.call_tool(
+                "kb_delete", {"path": "notes/2026-12-06-zebra.md", "reason": "phone test"}
+            )
+    assert out.data["path"] == "notes/2026-12-06-zebra.md"
+    assert not (root / "notes/2026-12-06-zebra.md").exists()
+    assert (root / "global/practice.md").exists() and (root / "global/machine/ports.md").exists()
+    entry = json.loads(service.writer.journal.read_text().splitlines()[-1])
+    assert (entry["tool"], entry["listener"]) == ("kb_delete", "remote")

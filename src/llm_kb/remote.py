@@ -76,6 +76,9 @@ class RemoteTools:
     ) -> dict[str, Any]:
         return self.service.note(title, content, suggested_target, client, remote=True)
 
+    def delete(self, path: str, reason: str, client: str | None = None) -> dict[str, Any]:
+        return self.service.delete(path, reason, client, remote=True)
+
 
 class BearerGuard:
     """Refuses every request but `/health` without `Authorization: Bearer <token>` (compared in

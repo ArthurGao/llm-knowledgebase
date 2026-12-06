@@ -144,6 +144,9 @@ class Forwarder:
         }
         return self._forward("kb_note", args)
 
+    def delete(self, path: str, reason: str, client: str | None = None) -> dict[str, Any]:
+        return self._forward("kb_delete", {"path": path, "reason": reason, "client": client})
+
 
 def build_front(cfg: MachineConfig, *, connect_timeout_s: float = 1.0) -> FastMCP:
     return build_mcp(Forwarder(cfg, connect_timeout_s))

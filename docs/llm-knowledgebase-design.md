@@ -445,6 +445,19 @@ As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
   from a terminal it worked. `kb-host.sh status` showing the tunnel agent "running" is therefore
   not proof: check `https://<domain>/health` answers 200. The tunnel command takes `--log=stdout`
   so `tunnel.log` holds ngrok's log.
+- **Notes are searchable everywhere (owner, 2026-12-06).** The phone test showed a `kb_note` was
+  invisible to every client, the Mac included: the inbox is gitignored, so not a KB file. The
+  owner chose a tracked `notes/` folder: the KB's `[write] inbox = "notes/"`, its rules in
+  `notes/README.md` (no keys, IPs or customer material: notes are committed and served remotely;
+  the pre-commit secret scan covers them). `inbox/` stays as Claude Desktop's gitignored staging.
+- **`kb_delete`, notes only (owner, 2026-12-06).** An eighth tool, destructive-hinted, local and
+  remote (remote write rules apply). It deletes only a file directly in the notes folder, never
+  its README and never a page; the path check is a string check made before any git or disk call.
+  The note is first copied to `trash/` beside the journal (mode 0600, named
+  `<time>-<sha12>-<path>`), re-read, and unlinked only if an editor did not save it meanwhile
+  (Codex review). Journaled as `kb_delete` with `after: null`. `llm-kb writes` lists the
+  deletion of a committed note (git shows it); a note deleted before it was committed leaves git
+  nothing to show, so it is found in `trash/` only.
 
 Client setup (documented in the repo README)
 - Claude Code: `claude mcp add --scope user kb -- llm-kb mcp --stdio` (done by `llm-kb mode search`).

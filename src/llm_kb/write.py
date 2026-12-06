@@ -1,4 +1,4 @@
-"""The write tools (design §9): `kb_edit`, `kb_create`, `kb_note`.
+"""The write tools (design §9): `kb_edit`, `kb_create`, `kb_note`, `kb_delete` (notes only).
 
 Every write passes the path policy (§6.1; the remote rules only for the remote listener), the
 content checks (size cap, text only, a secret scanner that refuses and never redacts), and is
@@ -6,7 +6,8 @@ written without following a symlink in any path component: each directory is ope
 O_NOFOLLOW relative to its parent; an edit writes a temp file in that directory and renames it
 into place, a new page is created exclusively in place. An edit re-reads the file just before
 replacing it, so a save from an editor in between is refused rather than overwritten. Each write
-is journaled. Nothing is ever added, committed or pushed to git.
+is journaled. Nothing is ever added, committed or pushed to git. A deleted note is first copied to
+the trash beside the journal, so it can be brought back whether or not git has it.
 """
 
 import contextlib
@@ -71,14 +72,20 @@ def find_secret(text: str) -> str | None:
     return None
 
 
+def _inbox(cfg: KbConfig) -> str:
+    if not cfg.write.inbox:
+        raise WriteRefused("this knowledge base has no inbox ([write] inbox)")
+    return cfg.write.inbox.strip("/")
+
+
 def _check_remote_writes(cfg: KbConfig) -> None:
     if not cfg.remote.writes:
         raise PathRefused("this knowledge base is read-only for remote clients")
 
 
 def _before_replace() -> None:
-    """Called between writing the temp file and re-checking the target (tests use it to land an
-    editor's save in that window)."""
+    """Called between writing the temp file (or the trash copy) and re-checking the target (tests
+    use it to land an editor's save in that window)."""
 
 
 @dataclass(frozen=True)
@@ -87,18 +94,27 @@ class WriteResult:
     sha256: str
 
 
+@dataclass(frozen=True)
+class DeleteResult:
+    path: str
+    sha256: str  # of the deleted text
+    trash: str  # where it was kept
+
+
 class Writer:
     def __init__(
         self,
         root: Path,
         kb_cfg: Callable[[], KbConfig],
         journal: Path,
+        trash: Path,
         lock: Callable[[str], threading.Lock],
         after_write: Callable[[str], None],
     ) -> None:
         self.root = root.resolve()
         self.kb_cfg = kb_cfg  # read per call: `.llm-kb.toml` may be reloaded
         self.journal = journal
+        self.trash = trash
         self.lock = lock
         self.after_write = after_write
         self._journal_lock = threading.Lock()
@@ -166,10 +182,8 @@ class Writer:
         cfg = self.kb_cfg()
         if remote:
             _check_remote_writes(cfg)
-        if not cfg.write.inbox:
-            raise WriteRefused("this knowledge base has no inbox ([write] inbox)")
+        inbox = _inbox(cfg)
         self._check_content(f"{title}\n{content}\n{suggested_target or ''}")
-        inbox = cfg.write.inbox.strip("/")
         stem = f"{datetime.now(UTC):%Y-%m-%d}-{_slug(title)}"
         front = [
             "---",
@@ -194,6 +208,35 @@ class Writer:
                 continue
             return self._done("kb_note", rel, title, client, remote, None, data)
         raise WriteRefused(f"too many notes named {stem} today")
+
+    def delete(
+        self, rel: str, reason: str, *, client: str | None = None, remote: bool = False
+    ) -> DeleteResult:
+        """Delete a note (a file directly in `[write] inbox`, not its README). Pages are never
+        deleted by a tool: a client that is wrong can only write, and every write is undone."""
+        inbox = _inbox(self.kb_cfg())
+        parent, _, name = rel.rpartition("/")
+        if parent != inbox or name == "README.md":  # a string check, before any git or disk call
+            raise PathRefused(f"{rel}: kb_delete deletes only notes ({inbox}/)")
+        self._check_path(rel, remote)
+        with self.lock(rel), self._dir(rel, create=False) as (dfd, fname):
+            data, _ = _read_at(dfd, fname, rel)
+            before = sha256_hex(data)
+            # the content hash in the name: a clash can only be the same text, already kept
+            kept = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{before[:12]}-{rel.replace('/', '__')}"
+            self.trash.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tfd = os.open(self.trash, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                with contextlib.suppress(FileExistsError):
+                    _create_new_at(tfd, kept, data, mode=0o600)
+            finally:
+                os.close(tfd)
+            _before_replace()
+            if sha256_hex(_read_at(dfd, fname, rel)[0]) != before:  # an editor saved it meanwhile
+                raise WriteRefused(f"{rel} changed while deleting (another editor saved it)")
+            os.unlink(fname, dir_fd=dfd)  # only once the copy is safe
+        self._journal("kb_delete", rel, reason, client, remote, before, None)
+        return DeleteResult(rel, before, str(self.trash / kept))
 
     # ------------------------------------------------------------ checks
 
@@ -287,7 +330,20 @@ class Writer:
         before: str | None,
         data: bytes,
     ) -> WriteResult:
-        after = sha256_hex(data)
+        result = WriteResult(rel, sha256_hex(data))
+        self._journal(tool, rel, reason, client, remote, before, result.sha256)
+        return result
+
+    def _journal(
+        self,
+        tool: str,
+        rel: str,
+        reason: str,
+        client: str | None,
+        remote: bool,
+        before: str | None,
+        after: str | None,  # None: the file was deleted
+    ) -> None:
         entry = {
             "time": datetime.now(UTC).isoformat(timespec="seconds"),
             "listener": "remote" if remote else "local",
@@ -303,8 +359,7 @@ class Writer:
             fd = os.open(self.journal, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        self.after_write(rel)  # searchable now, not at the watcher's next pass
-        return WriteResult(rel, after)
+        self.after_write(rel)  # searchable (or gone) now, not at the watcher's next pass
 
 
 def _refuse_case_twin(dfd: int, part: str, rel: str) -> None:
@@ -355,12 +410,12 @@ def _replace_at(dfd: int, name: str, data: bytes, mode: int, *, expect: str, rel
         raise
 
 
-def _create_new_at(dfd: int, name: str, data: bytes) -> None:
+def _create_new_at(dfd: int, name: str, data: bytes, *, mode: int = 0o644) -> None:
     """Creates `name` only if nothing is there (O_EXCL, never through a symlink). Not a temp file
     hard-linked into place: macOS FSEvents then reports the page's later events under the temp
     name, so the watcher missed its deletion. Readers through llm-kb never see it half written:
     the sync of this path waits on the lock the write holds. FileExistsError when taken."""
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dfd)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
