@@ -180,13 +180,12 @@ port = 8771
 public_url = "https://kb.example.com"
 auth = "bearer"                       # bearer | oauth   (remote never runs without auth)
 bearer_token_env = "LLM_KB_BEARER"
-[remote.oauth]
-provider = "github"                   # github | google (whatever the framework offers)
-client_id_env = "LLM_KB_OAUTH_CLIENT_ID"
-client_secret_env = "LLM_KB_OAUTH_CLIENT_SECRET"
-jwt_signing_key_env = "LLM_KB_JWT_KEY"
-storage_key_env = "LLM_KB_STORAGE_KEY"
-allowed_users = ["github-login"]      # anyone else is refused after login
+[remote.oauth]                        # used when auth = "oauth" (K6)
+provider = "github"                   # only github is built
+client_id = "Ov23li..."               # the GitHub OAuth app's; not a secret
+client_secret_env = "LLM_KB_OAUTH_CLIENT_SECRET"  # unset: oauth-client.secret beside the index, 0600
+jwt_signing_key_env = "LLM_KB_JWT_KEY"            # unset: oauth-jwt.key beside the index, made once
+allowed_users = ["github-login"]      # required; anyone else is refused at sign-in
 
 [search]
 backend = "hybrid"                    # hybrid | bm25 | grep
@@ -391,6 +390,25 @@ OAuth ships in v1 but the owner runs `bearer` until a client needs OAuth. Automa
 metadata ChatGPT and Claude require (S256 advertised, `resource`, `authorization_servers`,
 `registration_endpoint`); the owner can exercise it live with a Claude connector. Live ChatGPT
 verification needs a Business+ account and is recorded as not done.
+
+As built (K6, 2026-12-06; `llm_kb.oauth`, FastMCP 4.2.7), the builder's calls:
+- `AllowlistGitHubProvider` subclasses FastMCP's `GitHubProvider` (DCR, CIMD, PKCE S256, both
+  metadata documents, FastMCP JWTs over the GitHub token, its own Fernet-encrypted file store that
+  culls expired entries). Ours: a login not in `allowed_users` (case-insensitive) is refused when
+  the sign-in's code is exchanged, so no token is issued or stored for it (`invalid_grant`, the
+  code spent); every request's token is checked against the list again.
+- The GitHub grant asks `read:user`, not FastMCP's default `user` (which may write the profile).
+  GitHub's answer to "who is this token" is cached 300 s, else every MCP request calls GitHub
+  twice; revoking the grant on GitHub therefore takes up to 5 minutes to bite.
+- Modes are exclusive: with `auth = "oauth"` the static remote bearer opens nothing. The owner
+  keeps `bearer`; OAuth is for clients without a header field (ChatGPT) and is off by default.
+- Startup refuses: no `allowed_users`, no `client_id`, a `public_url` that is not `https://`
+  (Codex review), a client secret neither in `$LLM_KB_OAUTH_CLIENT_SECRET` nor in a 0600
+  `oauth-client.secret` beside the index. The JWT key is `$LLM_KB_JWT_KEY` or `oauth-jwt.key`,
+  made once; the storage key is derived from it by FastMCP. The GitHub OAuth app's callback is
+  `<public_url>/auth/callback`.
+- Tests never call GitHub: the check is replaced at `GitHubTokenVerifier.verify_token` (sign-in)
+  or `GitHubProvider.load_access_token` (requests).
 
 ## 11. Deployment (owner's Mac; the same recipe documents generic installs)
 

@@ -51,10 +51,9 @@ class LocalSettings(_Strict):
 
 class OAuthSettings(_Strict):
     provider: str = "github"
-    client_id_env: str = "LLM_KB_OAUTH_CLIENT_ID"
+    client_id: str | None = None  # the GitHub OAuth app's; not a secret
     client_secret_env: str = "LLM_KB_OAUTH_CLIENT_SECRET"
     jwt_signing_key_env: str = "LLM_KB_JWT_KEY"
-    storage_key_env: str = "LLM_KB_STORAGE_KEY"
     allowed_users: list[str] = []
 
 

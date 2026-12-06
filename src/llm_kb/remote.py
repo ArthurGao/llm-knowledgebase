@@ -1,21 +1,24 @@
 """The remote listener (design §5, §10): what a tunnel points at, for Claude web, desktop and phone.
-Every request but `/health` needs the remote bearer; every tool runs with the remote policy (no
-`read_deny` area is searched, listed or read; writes obey `write_deny`). Which policy applies is
-decided by the listener a request arrived on, never by the request."""
+Every request but `/health` needs the remote bearer, or with `remote.auth = "oauth"` a token from
+the OAuth sign-in (`llm_kb.oauth`; its metadata and sign-in routes are open, as OAuth needs); every
+tool runs with the remote policy (no `read_deny` area is searched, listed or read; writes obey
+`write_deny`). Which policy applies is decided by the listener a request arrived on, never by the
+request."""
 
-import os
 from typing import Any
 from urllib.parse import urlparse
 
 import uvicorn
+from fastmcp.server.auth import AuthProvider
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from llm_kb.auth import bearer_ok, ensure_token
+from llm_kb.auth import bearer_ok, env_or_token
 from llm_kb.config import MachineConfig
 from llm_kb.errors import ConfigError
 from llm_kb.mcp_tools import build_mcp
+from llm_kb.oauth import oauth_provider
 from llm_kb.service import KbService
 
 MIN_TOKEN = 32
@@ -97,9 +100,18 @@ class BearerGuard:
 
 
 def build_remote_app(
-    service: KbService, *, token: str, public_url: str | None = None
-) -> BearerGuard:
-    mcp = build_mcp(RemoteTools(service))
+    service: KbService,
+    *,
+    token: str | None = None,
+    auth: AuthProvider | None = None,
+    public_url: str | None = None,
+) -> ASGIApp:
+    """Exactly one of `token` (the static bearer) and `auth` (OAuth)."""
+    if (token is None) == (auth is None):
+        raise ValueError(
+            "give the remote listener exactly one of a bearer token and an auth provider"
+        )
+    mcp = build_mcp(RemoteTools(service), auth=auth)
 
     @mcp.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> JSONResponse:
@@ -111,14 +123,14 @@ def build_remote_app(
         host_origin_protection=True if host else None,
         allowed_hosts=[host] if host else None,
     )
-    return BearerGuard(app, token)
+    return app if token is None else BearerGuard(app, token)
 
 
 def remote_token(cfg: MachineConfig) -> str:
     """The bearer from `remote.bearer_token_env`, else from `remote.token` beside the index (made
     on first use, mode 0600): a launchd agent then needs no secret in its plist."""
     name = cfg.remote.bearer_token_env
-    token = os.environ.get(name, "").strip() or ensure_token(cfg, "remote.token")
+    token = env_or_token(cfg, name, "remote.token")
     if len(token) < MIN_TOKEN:
         raise ConfigError(
             f"the remote bearer (${name} or remote.token) must be at least {MIN_TOKEN} characters"
@@ -132,11 +144,12 @@ def remote_servers(service: KbService, cfg: MachineConfig) -> list[uvicorn.Serve
     settings = cfg.remote
     if not settings.enabled:
         return []
-    if settings.auth != "bearer":
-        raise ConfigError(f"remote.auth = {settings.auth!r}: oauth comes with stage K6; use bearer")
     if settings.port == cfg.local.port:
         raise ConfigError("remote.port must differ from local.port")
-    app = build_remote_app(service, token=remote_token(cfg), public_url=settings.public_url)
+    if settings.auth == "oauth":
+        app = build_remote_app(service, auth=oauth_provider(cfg), public_url=settings.public_url)
+    else:
+        app = build_remote_app(service, token=remote_token(cfg), public_url=settings.public_url)
     config = uvicorn.Config(
         app, host="127.0.0.1", port=settings.port, log_level="info", timeout_graceful_shutdown=10
     )

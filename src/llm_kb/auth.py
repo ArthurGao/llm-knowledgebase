@@ -30,6 +30,12 @@ def read_token(cfg: MachineConfig, name: str = "serve.token") -> str | None:
         return None
 
 
+def env_or_token(cfg: MachineConfig, env: str, name: str) -> str:
+    """`$env` when set, else the token file `name` (made on first use): a launchd agent then needs
+    no secret in its plist."""
+    return os.environ.get(env, "").strip() or ensure_token(cfg, name)
+
+
 def ensure_token(cfg: MachineConfig, name: str = "serve.token") -> str:
     """The token in `name`, created on first use (mode 0600, never rewritten). Written to a private
     temp file and linked into place, so a reader never sees a half-written token."""

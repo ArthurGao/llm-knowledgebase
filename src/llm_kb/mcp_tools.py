@@ -5,6 +5,7 @@ from typing import Any, Protocol
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AuthProvider
 from mcp.types import ToolAnnotations
 
 from llm_kb.errors import LlmKbError
@@ -73,8 +74,8 @@ def _tool_errors[T](call: Callable[[], T]) -> T:
         raise ToolError(str(exc)) from exc
 
 
-def build_mcp(service: KbTools) -> FastMCP:
-    mcp = FastMCP("llm-kb", instructions=INSTRUCTIONS)
+def build_mcp(service: KbTools, *, auth: AuthProvider | None = None) -> FastMCP:
+    mcp = FastMCP("llm-kb", instructions=INSTRUCTIONS, auth=auth)
 
     @mcp.tool(annotations=READ_ONLY)
     def kb_search(
