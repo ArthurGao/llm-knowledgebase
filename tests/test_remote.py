@@ -221,3 +221,30 @@ async def test_remote_guidelines_obey_read_deny(
         assert service.guidelines()["text"].endswith("secret house rules\n")  # local: unchanged
     finally:
         service.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("kb_edit", {"path": "inbox/2026-12-06-n.md", "old_text": "guess", "new_text": "x"}),
+        ("kb_edit", {"path": "inbox/missing.md", "old_text": "guess", "new_text": "x"}),
+        ("kb_create", {"path": "inbox/2026-12-06-n.md", "content": "# x\n"}),
+        ("kb_create", {"path": "inbox/missing.md", "content": "# x\n"}),
+    ],
+)
+async def test_remote_writes_never_probe_read_denied_paths(
+    service: KbService, tool: str, args: dict[str, str]
+) -> None:
+    """A read-denied page must not be guessed through edit errors ("occurs 0 times") nor its
+    existence tested through create ("already exists"): one refusal, whatever is on disk."""
+    note = service.root / "inbox/2026-12-06-n.md"
+    note.parent.mkdir(exist_ok=True)
+    note.write_text("# Note\n\nguess what\n")
+    with running(build_remote_app(service, token=BEARER)) as url:
+        async with Client(f"{url}/mcp", auth=BEARER) as client:
+            with pytest.raises(ToolError) as refused:
+                await client.call_tool(tool, args | {"reason": "r"})
+    assert str(refused.value) == f"{args['path']}: not readable remotely"
+    assert note.read_text() == "# Note\n\nguess what\n"
+    assert not (service.root / "inbox/missing.md").exists()

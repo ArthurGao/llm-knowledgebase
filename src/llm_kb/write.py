@@ -223,6 +223,10 @@ class Writer:
                 raise PathRefused(f"{rel}: the writing guide is never written remotely")
             if matches_any(cfg.remote.write_deny, rel):
                 raise PathRefused(f"{rel}: denied to remote writes (remote.write_deny)")
+            # before any look at the disk: an edit's "occurs 0 times" or a create's "already
+            # exists" would let a remote client probe a page it may not read
+            if matches_any(cfg.remote.read_deny, rel):
+                raise PathRefused(f"{rel}: not readable remotely")
         if creating:
             try:
                 ignored = is_git_ignored(self.root, rel)

@@ -426,7 +426,11 @@ As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
   is ignored (it names a path on another machine).
 - Remote visibility: `kb_search` (index filter and grep fallback), `kb_list`, `kb_read` and
   `kb_guidelines` drop or refuse `read_deny` paths (the guide was missed until the Codex review);
-  writes follow §6.1's remote rules (K4).
+  writes follow §6.1's remote rules (K4). A remote `kb_edit` or `kb_create` of a `read_deny`
+  path is refused before the disk is looked at ("not readable remotely"), so an edit's
+  "occurs 0 times" or a create's "already exists" cannot probe a page the client may not read
+  (security review of `0964406`). `kb_note` still writes to the inbox, which is read-denied:
+  the only thing it reveals is whether a note of the same date and title exists (its `-2` name).
 - Live check, 2026-12-06, through a temporary ngrok URL with a plain MCP client: no bearer 401;
   `/status` 404; 7 tools; `kb_search` hybrid in 1.7 s with no machine, accounts or inbox hit;
   `kb_list global/` without denied pages; `kb_read` of machine, accounts and a case variant
