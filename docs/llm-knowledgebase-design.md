@@ -458,6 +458,9 @@ As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
   (Codex review). Journaled as `kb_delete` with `after: null`. `llm-kb writes` lists the
   deletion of a committed note (git shows it); a note deleted before it was committed leaves git
   nothing to show, so it is found in `trash/` only.
+- **Done 2026-12-06.** From the owner's phone (claude.ai custom connector, sign-in method "API key"
+  holding the remote token): `kb_note`, `kb_search` and `kb_delete` through the tunnel, journaled
+  as `remote`. With the 10 live checks above, the stage's done-criterion holds.
 
 Client setup (documented in the repo README)
 - Claude Code: `claude mcp add --scope user kb -- llm-kb mcp --stdio` (done by `llm-kb mode search`).
