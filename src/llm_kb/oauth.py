@@ -1,8 +1,9 @@
 """OAuth on the remote listener (design §10, K6), for clients that take no static header (ChatGPT)
 and for a Claude connector that signs in. FastMCP's GitHub proxy does the protocol (DCR, CIMD, PKCE
 S256, metadata, its own JWTs over the GitHub token, an encrypted store that culls what expired);
-this module adds what is ours: only the GitHub logins in `remote.oauth.allowed_users` get in, the
-GitHub grant is read-only, and the secrets live in 0600 files beside the index (or environment
+this module adds what is ours: only the GitHub accounts in `remote.oauth.allowed_github_ids` get
+in (by numeric id: a login can be renamed and then taken by someone else), the GitHub grant is
+read-only, and the secrets live in 0600 files beside the index (or environment
 variables), never in a plist."""
 
 import os
@@ -24,17 +25,17 @@ GITHUB_CHECK_CACHE_S = 300  # else every MCP request asks GitHub twice; revocati
 
 
 class AllowlistGitHubProvider(GitHubProvider):
-    """GitHub sign-in, and only the allowed logins (GitHub logins ignore case). Someone else is
+    """GitHub sign-in, and only the allowed account ids (`sub`, GitHub's user id). Someone else is
     refused when the sign-in ends, before any token is issued or stored; a token is checked again
     on every request."""
 
-    def __init__(self, *, allowed_users: list[str], **kwargs: Any) -> None:
+    def __init__(self, *, allowed_github_ids: list[int], **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.allowed = {u.casefold() for u in allowed_users}
+        self.allowed = {str(i) for i in allowed_github_ids}
 
     def _is_allowed(self, token: AccessToken | None) -> bool:
-        login = (token.claims or {}).get("login") if isinstance(token, AccessToken) else None
-        return isinstance(login, str) and login.casefold() in self.allowed
+        sub = (token.claims or {}).get("sub") if isinstance(token, AccessToken) else None
+        return isinstance(sub, str) and sub in self.allowed
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
@@ -76,8 +77,11 @@ def oauth_provider(cfg: MachineConfig) -> AllowlistGitHubProvider:
     settings = remote.oauth
     if settings.provider != "github":
         raise ConfigError(f"remote.oauth.provider = {settings.provider!r}: only github is built")
-    if not settings.allowed_users:
-        raise ConfigError("remote.oauth.allowed_users is empty: every GitHub account could sign in")
+    if not settings.allowed_github_ids:
+        raise ConfigError(
+            "remote.oauth.allowed_github_ids is empty: every GitHub account could sign in "
+            "(an id: gh api user --jq .id)"
+        )
     if not remote.public_url or not remote.public_url.startswith("https://"):
         raise ConfigError(
             "remote.auth = 'oauth' needs remote.public_url, the tunnel's https:// URL (sign-in "
@@ -86,7 +90,7 @@ def oauth_provider(cfg: MachineConfig) -> AllowlistGitHubProvider:
     if not settings.client_id:
         raise ConfigError("remote.oauth.client_id is not set: the GitHub OAuth app's client id")
     return AllowlistGitHubProvider(
-        allowed_users=settings.allowed_users,
+        allowed_github_ids=settings.allowed_github_ids,
         client_id=settings.client_id,
         client_secret=_client_secret(cfg),
         base_url=remote.public_url.rstrip("/"),

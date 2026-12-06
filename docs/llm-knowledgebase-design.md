@@ -185,7 +185,7 @@ provider = "github"                   # only github is built
 client_id = "Ov23li..."               # the GitHub OAuth app's; not a secret
 client_secret_env = "LLM_KB_OAUTH_CLIENT_SECRET"  # unset: oauth-client.secret beside the index, 0600
 jwt_signing_key_env = "LLM_KB_JWT_KEY"            # unset: oauth-jwt.key beside the index, made once
-allowed_users = ["github-login"]      # required; anyone else is refused at sign-in
+allowed_github_ids = [12345678]       # required; numeric (gh api user --jq .id), not logins
 
 [search]
 backend = "hybrid"                    # hybrid | bm25 | grep
@@ -384,7 +384,7 @@ As built (K4, 2026-12-06; `llm_kb.write`), the builder's calls:
 | --- | --- | --- |
 | local token | local listener only | loopback-only, Host/Origin checks, `serve.token` bearer with proof-of-possession (§5) |
 | bearer | remote | constant-time compare of `Authorization: Bearer <token>`; enough for Claude connectors (static header) |
-| oauth | remote | FastMCP OAuth proxy in front of an upstream IdP (GitHub first): DCR, PKCE S256, protected-resource and AS metadata, JWT access tokens, encrypted file storage for clients and tokens; then `allowed_users` check on the upstream identity (ours, tested) |
+| oauth | remote | FastMCP OAuth proxy in front of an upstream IdP (GitHub first): DCR, PKCE S256, protected-resource and AS metadata, JWT access tokens, encrypted file storage for clients and tokens; then an `allowed_github_ids` check on the upstream identity (ours, tested) |
 
 OAuth ships in v1 but the owner runs `bearer` until a client needs OAuth. Automated tests assert the
 metadata ChatGPT and Claude require (S256 advertised, `resource`, `authorization_servers`,
@@ -394,7 +394,8 @@ verification needs a Business+ account and is recorded as not done.
 As built (K6, 2026-12-06; `llm_kb.oauth`, FastMCP 4.2.7), the builder's calls:
 - `AllowlistGitHubProvider` subclasses FastMCP's `GitHubProvider` (DCR, CIMD, PKCE S256, both
   metadata documents, FastMCP JWTs over the GitHub token, its own Fernet-encrypted file store that
-  culls expired entries). Ours: a login not in `allowed_users` (case-insensitive) is refused when
+  culls expired entries). Ours: an account whose GitHub id (`sub`) is not in `allowed_github_ids`
+  is refused when
   the sign-in's code is exchanged, so no token is issued or stored for it (`invalid_grant`, the
   code spent); every request's token is checked against the list again.
 - The GitHub grant asks `read:user`, not FastMCP's default `user` (which may write the profile).
@@ -402,7 +403,9 @@ As built (K6, 2026-12-06; `llm_kb.oauth`, FastMCP 4.2.7), the builder's calls:
   twice; revoking the grant on GitHub therefore takes up to 5 minutes to bite.
 - Modes are exclusive: with `auth = "oauth"` the static remote bearer opens nothing. The owner
   keeps `bearer`; OAuth is for clients without a header field (ChatGPT) and is off by default.
-- Startup refuses: no `allowed_users`, no `client_id`, a `public_url` that is not `https://`
+- The allowlist holds numeric ids, not logins (security review of `58f512f`): a login can be
+  renamed and then registered by someone else, an id never changes.
+- Startup refuses: no `allowed_github_ids`, no `client_id`, a `public_url` that is not `https://`
   (Codex review), a client secret neither in `$LLM_KB_OAUTH_CLIENT_SECRET` nor in a 0600
   `oauth-client.secret` beside the index. The JWT key is `$LLM_KB_JWT_KEY` or `oauth-jwt.key`,
   made once; the storage key is derived from it by FastMCP. The GitHub OAuth app's callback is

@@ -37,7 +37,7 @@ def service(make_kb: MakeKb, machine_config: MachineCfg, embedder: DownEmbedder)
 
 
 def _cfg(service: KbService, **oauth: Any) -> MachineConfig:
-    settings = {"client_id": "Ov23liTEST", "allowed_users": ["Owner-Login"]} | oauth
+    settings = {"client_id": "Ov23liTEST", "allowed_github_ids": [1234]} | oauth
     remote = RemoteSettings(
         enabled=True, auth="oauth", public_url=PUBLIC, oauth=OAuthSettings(**settings)
     )
@@ -86,30 +86,35 @@ def test_mcp_without_a_token_points_at_the_metadata(service: KbService, secret_f
         assert httpx.post(f"{url}/mcp", json={}, headers=bearer).status_code == 401
 
 
-def _upstream(login: str | None) -> Callable[..., Any]:
+def _upstream(sub: str | None, login: str) -> Callable[..., Any]:
     async def load(self: GitHubProvider, token: str) -> AccessToken | None:
         if token != "valid":
             return None
-        return AccessToken(
-            token=token, client_id="c", scopes=["read:user"], claims={"login": login}
-        )
+        claims = {"login": login} | ({"sub": sub} if sub is not None else {})
+        return AccessToken(token=token, client_id="c", scopes=["read:user"], claims=claims)
 
     return load
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("login", "allowed"),
-    [("Owner-Login", True), ("owner-login", True), ("someone-else", False), (None, False)],
+    ("sub", "login", "allowed"),
+    [
+        ("1234", "owner-login", True),
+        ("1234", "renamed-owner", True),  # a login can change; the id cannot
+        ("5678", "owner-login", False),  # someone who took over the owner's old login
+        (None, "owner-login", False),
+    ],
 )
-async def test_only_allowed_github_users_get_in(
+async def test_only_allowed_github_ids_get_in(
     service: KbService,
     secret_file: Path,
     monkeypatch: pytest.MonkeyPatch,
-    login: str | None,
+    sub: str | None,
+    login: str,
     allowed: bool,
 ) -> None:
-    monkeypatch.setattr(GitHubProvider, "load_access_token", _upstream(login))
+    monkeypatch.setattr(GitHubProvider, "load_access_token", _upstream(sub, login))
     provider = oauth_provider(_cfg(service))
     assert isinstance(provider, AllowlistGitHubProvider)
     got = await provider.load_access_token("valid")
@@ -125,7 +130,7 @@ def test_github_scope_is_read_only(service: KbService, secret_file: Path) -> Non
 @pytest.mark.parametrize(
     ("oauth", "remote", "why"),
     [
-        ({"allowed_users": []}, {}, "allowed_users"),
+        ({"allowed_github_ids": []}, {}, "allowed_github_ids"),
         ({"client_id": None}, {}, "client_id"),
         ({}, {"public_url": None}, "public_url"),
         ({}, {"public_url": "http://kb.example.com"}, "https"),
@@ -177,9 +182,9 @@ def test_serve_starts_the_remote_listener_in_oauth_mode(
 
 
 async def _signed_in(
-    provider: AllowlistGitHubProvider, monkeypatch: pytest.MonkeyPatch, login: str
+    provider: AllowlistGitHubProvider, monkeypatch: pytest.MonkeyPatch, sub: str
 ) -> Any:
-    """Run the token exchange that ends a sign-in, GitHub having answered with `login`."""
+    """Run the token exchange that ends a sign-in, GitHub having answered with user id `sub`."""
     import time
 
     from fastmcp.server.auth.oauth_proxy.models import ClientCode
@@ -189,7 +194,7 @@ async def _signed_in(
     from pydantic import AnyUrl
 
     async def github_says(self: GitHubTokenVerifier, token: str) -> AccessToken | None:
-        claims = {"login": login}
+        claims = {"sub": sub, "login": "owner-login"}
         return AccessToken(token=token, client_id="c", scopes=["read:user"], claims=claims)
 
     monkeypatch.setattr(GitHubTokenVerifier, "verify_token", github_says)
@@ -231,7 +236,7 @@ async def test_a_github_user_not_allowed_gets_no_token_at_sign_in(
     provider = oauth_provider(_cfg(service))
     provider.set_mcp_path("/mcp")
     with pytest.raises(TokenError) as refused:
-        await _signed_in(provider, monkeypatch, "someone-else")
+        await _signed_in(provider, monkeypatch, "5678")
     assert refused.value.error == "invalid_grant"
     assert "not allowed" in (refused.value.error_description or "")
     assert await provider._code_store.get(key="code-1") is None  # the code is spent
@@ -243,5 +248,5 @@ async def test_the_owner_gets_a_token_at_sign_in(
 ) -> None:
     provider = oauth_provider(_cfg(service))
     provider.set_mcp_path("/mcp")
-    token = await _signed_in(provider, monkeypatch, "OWNER-LOGIN")
+    token = await _signed_in(provider, monkeypatch, "1234")
     assert token.access_token and token.access_token != "gho_upstream"  # FastMCP's own JWT

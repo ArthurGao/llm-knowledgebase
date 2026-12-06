@@ -54,7 +54,7 @@ class OAuthSettings(_Strict):
     client_id: str | None = None  # the GitHub OAuth app's; not a secret
     client_secret_env: str = "LLM_KB_OAUTH_CLIENT_SECRET"
     jwt_signing_key_env: str = "LLM_KB_JWT_KEY"
-    allowed_users: list[str] = []
+    allowed_github_ids: list[int] = []  # numeric ids: a login can be renamed and re-taken
 
 
 class RemoteSettings(_Strict):
