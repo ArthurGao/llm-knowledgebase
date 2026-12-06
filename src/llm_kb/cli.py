@@ -24,9 +24,18 @@ from llm_kb.config import (
 )
 from llm_kb.errors import IndexBusy, LlmKbError, PathRefused, ServeUnavailable
 from llm_kb.index import Index, index_lock
-from llm_kb.launchd import AGENTS_DIR, LOG_DIR, install, status, uninstall
+from llm_kb.launchd import (
+    AGENTS_DIR,
+    LOG_DIR,
+    install,
+    install_tunnel,
+    status,
+    uninstall,
+    uninstall_tunnel,
+)
 from llm_kb.mode import DESKTOP_CONFIG, default_exe, run_command, set_mode
 from llm_kb.read import read_lines
+from llm_kb.remote import remote_token
 from llm_kb.serve import fetch_status, run_serve
 from llm_kb.service import KbService, journal_path
 from llm_kb.snapshot import export_snapshot, import_snapshot
@@ -95,6 +104,9 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("--tokenizer", type=Path, help="tokenizer.json (default: bge-m3's, cached)")
     ev.add_argument("--out", type=Path, help="also write the report to this file")
     sub.add_parser("writes", help="tool writes not yet committed, for review (§9)")
+    sub.add_parser(
+        "remote-token", help="print the remote listener's bearer (for the connector's auth header)"
+    )
     snap = sub.add_parser("snapshot", help="move an index between machines (design §7.7)")
     snap.add_argument("action", choices=["export", "import"])
     snap.add_argument("file", type=Path)
@@ -127,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "eval":
             return _eval(args, cfg)
+        if args.cmd == "remote-token":
+            print(remote_token(cfg))
+            return 0
         if args.cmd == "writes":
             for e in uncommitted_writes(cfg.kb_root, journal_path(cfg)):
                 who = f"{e['client'] or 'unknown'}, {e['listener']}"
@@ -230,9 +245,11 @@ def _printable(text: str) -> str:
 
 
 def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:
+    """serve's agent, and the tunnel's when the remote listener is enabled with a tunnel."""
+    tunnel = cfg.remote.tunnel if cfg.remote.enabled else []
     if action == "install":
         exe = default_exe(which)
-        return [
+        lines = [
             install(
                 exe=exe,
                 config_path=cfg_path.resolve(),
@@ -241,8 +258,18 @@ def _service(action: str, cfg: MachineConfig, cfg_path: Path) -> list[str]:
                 run=mode_runner,
             )
         ]
+        if tunnel:
+            lines.append(
+                install_tunnel(
+                    tunnel, agents_dir=AGENTS_DIR, log_dir=LOG_DIR, run=mode_runner, which=which
+                )
+            )
+        return lines
     if action == "uninstall":
-        return [uninstall(agents_dir=AGENTS_DIR, run=mode_runner)]
+        return [
+            uninstall(agents_dir=AGENTS_DIR, run=mode_runner),
+            uninstall_tunnel(agents_dir=AGENTS_DIR, run=mode_runner),
+        ]
     return status(cfg, agents_dir=AGENTS_DIR, run=mode_runner)
 
 

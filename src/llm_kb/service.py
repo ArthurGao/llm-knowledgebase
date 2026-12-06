@@ -12,7 +12,7 @@ from llm_kb.enumerate import is_kb_file, list_kb_files
 from llm_kb.errors import PathRefused
 from llm_kb.hits import heading
 from llm_kb.index import Hit, Index, IndexUnavailable
-from llm_kb.paths import DocMeta
+from llm_kb.paths import DocMeta, classify
 from llm_kb.read import read_lines
 from llm_kb.search import Searcher
 from llm_kb.state import StateDB
@@ -98,10 +98,16 @@ class KbService:
         return out
 
     def read(
-        self, path: str, start_line: int | None = None, end_line: int | None = None
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        *,
+        remote: bool = False,
     ) -> dict[str, Any]:
         with self.syncer.lock(path):  # a write in progress on this path finishes first
-            return asdict(read_lines(self.root, self.kb_cfg, path, start_line, end_line))
+            result = read_lines(self.root, self.kb_cfg, path, start_line, end_line, remote=remote)
+            return asdict(result)
 
     def _after_write(self, rel: str) -> None:
         """Searchable at once. Without an index (the stdio front's files mode) nothing is synced:
@@ -158,8 +164,12 @@ class KbService:
             )
         )
 
-    def list(self, path_prefix: str = "") -> dict[str, Any]:
-        paths = [p for p in list_kb_files(self.root, self.kb_cfg) if p.startswith(path_prefix)]
+    def list(self, path_prefix: str = "", *, remote: bool = False) -> dict[str, Any]:
+        paths = [
+            p
+            for p in list_kb_files(self.root, self.kb_cfg)
+            if p.startswith(path_prefix) and (not remote or classify(p, self.kb_cfg).remote_visible)
+        ]
         files = []
         for rel in paths[:MAX_LIST]:
             try:
@@ -170,12 +180,14 @@ class KbService:
             files.append({"path": rel, "headings": outline})
         return {"files": files, "truncated": len(paths) > MAX_LIST}
 
-    def guidelines(self) -> dict[str, Any]:
+    def guidelines(self, *, remote: bool = False) -> dict[str, Any]:
         rel = self.kb_cfg.write.guidelines
         if not rel or not (self.root / rel).is_file():
             return {"path": None, "text": NO_GUIDE}
         if not is_kb_file(self.root, self.kb_cfg, rel):
             raise PathRefused(f"{rel}: the writing guide is not a file of this knowledge base")
+        if remote and not classify(rel, self.kb_cfg).remote_visible:
+            raise PathRefused(f"{rel}: not readable remotely")
         return {"path": rel, "text": (self.root / rel).read_text(encoding="utf-8")}
 
     def status(self, verify: bool = False) -> dict[str, Any]:

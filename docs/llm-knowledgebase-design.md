@@ -406,6 +406,32 @@ verification needs a Business+ account and is recorded as not done.
   (remote) — free on 2026-12-05; register them in the owner's `global/machine/ports.md`.
 - Hosted clients work only while the Mac is awake and online; this is accepted.
 
+As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
+- **Tunnel: ngrok, not cloudflared, on the owner's Mac (owner, 2026-12-06).** The owner's
+  Cloudflare account has no custom domain, and a named tunnel needs one; ngrok is installed and a
+  free account gets one static `*.ngrok-free.app` domain. The tunnel is a command in machine
+  config, not code: `[remote] tunnel = ["ngrok", "http", "--url=<domain>", "8771"]` (or
+  `["cloudflared", "tunnel", "run", "<name>"]`); `llm-kb service install` (and `kb-host.sh up`)
+  adds a second launchd agent, `io.github.llm-kb.tunnel`, that keeps it running (`KeepAlive`
+  always, log `tunnel.log`), resolving a bare command name at install time.
+- `serve` runs both listeners in one process and one event loop; when either stops, both stop
+  (launchd restarts serve). Startup refuses `auth = "oauth"` (K6), a remote port equal to the
+  local one, and a bearer shorter than 32 characters.
+- The bearer comes from `$LLM_KB_BEARER` when set, else from `remote.token` beside the index,
+  made on first use (mode 0600), so no secret sits in a plist. `llm-kb remote-token` prints it for
+  the connector's auth header.
+- Remote listener: every path but `/health` needs the bearer; `/health` answers `{"ok": true}`
+  and nothing else; `/status` and `/auth` (the local listener's) do not exist there. With
+  `public_url` set, FastMCP's Host check accepts only that host name. A hosted client's `cwd`
+  is ignored (it names a path on another machine).
+- Remote visibility: `kb_search` (index filter and grep fallback), `kb_list`, `kb_read` and
+  `kb_guidelines` drop or refuse `read_deny` paths (the guide was missed until the Codex review);
+  writes follow §6.1's remote rules (K4).
+- Live check, 2026-12-06, through a temporary ngrok URL with a plain MCP client: no bearer 401;
+  `/status` 404; 7 tools; `kb_search` hybrid in 1.7 s with no machine, accounts or inbox hit;
+  `kb_list global/` without denied pages; `kb_read` of machine, accounts and a case variant
+  refused; a remote `kb_edit` of a machine page refused. The temporary URL was closed after.
+
 Client setup (documented in the repo README)
 - Claude Code: `claude mcp add --scope user kb -- llm-kb mcp --stdio` (done by `llm-kb mode search`).
 - Codex: `[mcp_servers.kb]` in `~/.codex/config.toml` (done by `llm-kb mode search`).

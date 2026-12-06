@@ -63,7 +63,8 @@ class RemoteSettings(_Strict):
     port: int = 8771
     public_url: str | None = None
     auth: Literal["bearer", "oauth"] = "bearer"
-    bearer_token_env: str = "LLM_KB_BEARER"
+    bearer_token_env: str = "LLM_KB_BEARER"  # unset: remote.token beside the index
+    tunnel: list[str] = []  # the command a launchd agent keeps running, e.g. ngrok http …
     oauth: OAuthSettings = OAuthSettings()
 
 

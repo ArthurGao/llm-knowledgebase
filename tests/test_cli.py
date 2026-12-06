@@ -396,3 +396,53 @@ def test_cli_writes_escapes_control_characters(
     out = capsys.readouterr().out
     assert "\x1b" not in out and "\x07" not in out
     assert "clear\\x1b[2J screen" in out
+
+
+def test_cli_service_installs_the_tunnel_with_the_remote_listener(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import plistlib
+    import socket
+    import subprocess
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        remote_port = s.getsockname()[1]
+
+    def fake_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, "state = running\n", "")
+
+    cfg_file = Path(os.environ["LLM_KB_CONFIG"])
+    cfg_file.write_text(
+        cfg_file.read_text()
+        + f"[remote]\nenabled = true\nport = {remote_port}\n"
+        + 'tunnel = ["ngrok", "http", "--url=kb-test.ngrok-free.app", "8771"]\n'
+    )
+    monkeypatch.setattr(cli, "mode_runner", fake_launchctl)
+    monkeypatch.setattr(cli, "AGENTS_DIR", tmp_path / "agents")
+    monkeypatch.setattr(cli, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(cli, "which", lambda name: f"/opt/tools/{name}")
+    assert cli.main(["service", "install"]) == 0
+    tunnel = plistlib.loads((tmp_path / "agents/io.github.llm-kb.tunnel.plist").read_bytes())
+    # a bare command name is resolved now: launchd's PATH may not hold it
+    assert tunnel["ProgramArguments"][0] == "/opt/tools/ngrok"
+    capsys.readouterr()
+    assert cli.main(["service", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "tunnel agent: loaded (state = running)" in out
+    assert f"remote listener: not answering at http://127.0.0.1:{remote_port}" in out
+    assert cli.main(["service", "uninstall"]) == 0
+    assert not (tmp_path / "agents/io.github.llm-kb.tunnel.plist").exists()
+
+
+def test_cli_remote_token_prints_the_bearer(
+    setup: tuple[Path, MachineConfig, DownEmbedder],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("LLM_KB_BEARER", "b" * 40)
+    assert cli.main(["remote-token"]) == 0
+    assert capsys.readouterr().out.strip() == "b" * 40

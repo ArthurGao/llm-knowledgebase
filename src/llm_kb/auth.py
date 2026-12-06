@@ -10,6 +10,7 @@ import secrets
 from pathlib import Path
 
 import httpx
+from starlette.types import Scope
 
 from llm_kb.config import MachineConfig
 from llm_kb.errors import ServeUnavailable
@@ -17,23 +18,23 @@ from llm_kb.errors import ServeUnavailable
 NONCE = re.compile(r"[0-9a-f]{32,128}")
 
 
-def token_path(cfg: MachineConfig) -> Path:
+def token_path(cfg: MachineConfig, name: str = "serve.token") -> Path:
     """Beside the index and its lock, outside the KB."""
-    return cfg.index_dir.with_name("serve.token")
+    return cfg.index_dir.with_name(name)
 
 
-def read_token(cfg: MachineConfig) -> str | None:
+def read_token(cfg: MachineConfig, name: str = "serve.token") -> str | None:
     try:
-        return token_path(cfg).read_text(encoding="ascii").strip() or None
+        return token_path(cfg, name).read_text(encoding="ascii").strip() or None
     except FileNotFoundError:
         return None
 
 
-def ensure_token(cfg: MachineConfig) -> str:
-    """The token, created on first use (mode 0600, never rewritten). Written to a private temp file
-    and linked into place, so a reader never sees a half-written token."""
-    path = token_path(cfg)
-    if (existing := read_token(cfg)) is not None:
+def ensure_token(cfg: MachineConfig, name: str = "serve.token") -> str:
+    """The token in `name`, created on first use (mode 0600, never rewritten). Written to a private
+    temp file and linked into place, so a reader never sees a half-written token."""
+    path = token_path(cfg, name)
+    if (existing := read_token(cfg, name)) is not None:
         return existing
     path.parent.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(32)
@@ -44,10 +45,16 @@ def ensure_token(cfg: MachineConfig) -> str:
     try:
         os.link(tmp, path)  # fails if another process won the race: use its token
     except FileExistsError:
-        token = read_token(cfg) or token
+        token = read_token(cfg, name) or token
     finally:
         tmp.unlink()
     return token
+
+
+def bearer_ok(scope: Scope, expected: bytes) -> bool:
+    """`Authorization` equals `expected` (b"Bearer <token>"), compared in constant time."""
+    given = dict(scope["headers"]).get(b"authorization", b"")
+    return hmac.compare_digest(given, expected)
 
 
 def proof(token: str, nonce: str) -> str:

@@ -1,6 +1,5 @@
 """`llm-kb serve`: the one process that holds the index (design §5), listening on loopback only."""
 
-import hmac
 import sys
 import threading
 from collections.abc import Callable
@@ -14,11 +13,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from llm_kb.auth import NONCE, ensure_token, local_url, proof, verified_token
+from llm_kb.auth import NONCE, bearer_ok, ensure_token, local_url, proof, verified_token
 from llm_kb.config import MachineConfig
-from llm_kb.errors import IndexBusy, ServeUnavailable
+from llm_kb.errors import ConfigError, IndexBusy, ServeUnavailable
 from llm_kb.index import Index
 from llm_kb.mcp_tools import build_mcp
+from llm_kb.remote import remote_servers
 from llm_kb.service import KbService
 from llm_kb.watch import watch_kb
 
@@ -47,9 +47,7 @@ class Guard:
                 reason, status = "requests from a browser are refused", 403
             elif name not in LOOPBACK_NAMES:
                 reason, status = f"host {host!r} is refused: use 127.0.0.1", 403
-            elif scope["path"] not in OPEN_PATHS and not hmac.compare_digest(
-                headers.get("authorization", b""), self.expected
-            ):
+            elif scope["path"] not in OPEN_PATHS and not bearer_ok(scope, self.expected):
                 reason, status = "missing or wrong token (see serve.token)", 401
             else:
                 return await self.app(scope, receive, send)
@@ -107,7 +105,9 @@ def fetch_status(
 
 
 def uvicorn_config(app: ASGIApp, cfg: MachineConfig) -> uvicorn.Config:
-    return uvicorn.Config(app, host="127.0.0.1", port=cfg.local.port, log_level="info")
+    return uvicorn.Config(
+        app, host="127.0.0.1", port=cfg.local.port, log_level="info", timeout_graceful_shutdown=10
+    )
 
 
 def _reconcile_loop(service: KbService, stop: threading.Event) -> None:
@@ -145,6 +145,19 @@ def start_workers(service: KbService) -> Callable[[], None]:
     return stopper
 
 
+async def _serve_all(servers: list[uvicorn.Server]) -> None:
+    """Every listener in one event loop: when one stops (a signal, a failed bind), all stop."""
+
+    async def one(server: uvicorn.Server) -> None:
+        await server.serve()  # each drains within its timeout_graceful_shutdown
+        for other in servers:
+            other.should_exit = True
+
+    async with anyio.create_task_group() as tg:
+        for server in servers:
+            tg.start_soon(one, server)
+
+
 def run_serve(cfg: MachineConfig) -> int:
     try:
         index = Index.open(cfg)
@@ -152,10 +165,17 @@ def run_serve(cfg: MachineConfig) -> int:
         print(f"llm-kb serve: {exc}", file=sys.stderr)
         return 2
     service = KbService(cfg, index)
-    token = ensure_token(cfg)
+    try:
+        token = ensure_token(cfg)
+        servers = [uvicorn.Server(uvicorn_config(build_app(service, token=token), cfg))]
+        servers += remote_servers(service, cfg)  # refuses an unsafe remote configuration
+    except ConfigError as exc:
+        service.close()
+        print(f"llm-kb serve: {exc}", file=sys.stderr)
+        return 2
     stop_workers = start_workers(service)
     try:
-        uvicorn.Server(uvicorn_config(build_app(service, token=token), cfg)).run()
+        anyio.run(_serve_all, servers)
     finally:
         stop_workers()
         service.close()

@@ -120,3 +120,40 @@ def test_status_installed_but_not_loaded(
     cfg = _cfg_on_port(machine_config, dirs, unused_tcp_port)
     lines = status(cfg, agents_dir=dirs["agents_dir"], run=run)
     assert lines[0] == "launchd agent: installed, not loaded"
+
+
+TUNNEL = ["/opt/homebrew/bin/ngrok", "http", "--url=kb-test.ngrok-free.app", "8771"]
+
+
+def test_tunnel_agent_runs_the_configured_command(dirs: dict[str, Path]) -> None:
+    from llm_kb.launchd import TUNNEL_LABEL, install_tunnel
+
+    run = FakeLaunchctl()
+    install_tunnel(TUNNEL, agents_dir=dirs["agents_dir"], log_dir=dirs["log_dir"], run=run)
+    path = dirs["agents_dir"] / f"{TUNNEL_LABEL}.plist"
+    plist = plistlib.loads(path.read_bytes())
+    assert TUNNEL_LABEL == "io.github.llm-kb.tunnel"
+    assert plist["ProgramArguments"] == TUNNEL
+    assert plist["KeepAlive"] is True  # a tunnel that exits is restarted, clean exit or not
+    assert plist["StandardOutPath"] == str(dirs["log_dir"] / "tunnel.log")
+    assert run.calls[-1] == ["launchctl", "bootstrap", DOMAIN, str(path)]
+
+
+def test_tunnel_agent_uninstall(dirs: dict[str, Path]) -> None:
+    from llm_kb.launchd import TUNNEL_LABEL, install_tunnel, uninstall_tunnel
+
+    run = FakeLaunchctl()
+    install_tunnel(TUNNEL, agents_dir=dirs["agents_dir"], log_dir=dirs["log_dir"], run=run)
+    uninstall_tunnel(agents_dir=dirs["agents_dir"], run=run)
+    assert not (dirs["agents_dir"] / f"{TUNNEL_LABEL}.plist").exists()
+    assert run.calls[-1] == ["launchctl", "bootout", f"{DOMAIN}/{TUNNEL_LABEL}"]
+
+
+def test_tunnel_refuses_an_empty_command(dirs: dict[str, Path]) -> None:
+    from llm_kb.errors import ConfigError
+    from llm_kb.launchd import install_tunnel
+
+    with pytest.raises(ConfigError, match=r"remote\.tunnel"):
+        install_tunnel(
+            [], agents_dir=dirs["agents_dir"], log_dir=dirs["log_dir"], run=FakeLaunchctl()
+        )
