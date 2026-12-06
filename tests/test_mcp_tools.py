@@ -68,6 +68,28 @@ async def test_read_tools_are_read_only_and_write_tools_are_not(service: KbServi
     assert tools["kb_delete"].destructive_hint is True
 
 
+async def test_tool_order_and_idempotent_hints(service: KbService) -> None:
+    async with Client(build_mcp(service)) as client:
+        listed = await client.list_tools()
+    assert [t.name for t in listed] == [
+        "kb_search",
+        "kb_read",
+        "kb_list",
+        "kb_guidelines",
+        "kb_edit",
+        "kb_create",
+        "kb_note",
+        "kb_delete",
+    ]
+    tools = {t.name: t.annotations for t in listed}
+    assert all(a is not None and a.open_world_hint is False for a in tools.values())
+    assert tools["kb_note"].destructive_hint is False
+    assert tools["kb_create"].idempotent_hint is True
+    assert tools["kb_delete"].idempotent_hint is True
+    assert tools["kb_note"].idempotent_hint is not True
+    assert tools["kb_edit"].idempotent_hint is not True
+
+
 async def test_kb_edit_and_create_over_mcp(service: KbService) -> None:
     seen = await _call(service, "kb_read", {"path": "projects/alpha/README.md"})
     out = await _call(

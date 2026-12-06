@@ -13,8 +13,16 @@ from llm_kb.errors import LlmKbError
 READ_TOOLS = frozenset({"kb_search", "kb_read", "kb_list", "kb_guidelines"})  # safe to repeat
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 # No readOnlyHint: Claude and ChatGPT ask the user to confirm each write (design §9).
+# Idempotent: a repeat has no further effect (a second create is refused, a second delete
+# finds nothing). Not kb_note (each call adds a note) nor kb_edit (new_text may hold old_text).
 ADDS = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+ADDS_ONCE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
 CHANGES = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+REMOVES = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+)
 INSTRUCTIONS = (
     "The owner's knowledge base: their projects, engineering practices, machines and accounts. "
     "Search it before answering questions about those; read the lines a hit points to with kb_read."
@@ -129,7 +137,7 @@ def build_mcp(service: KbTools, *, auth: AuthProvider | None = None) -> FastMCP:
             lambda: service.edit(path, old_text, new_text, reason, client, expected_sha256)
         )
 
-    @mcp.tool(annotations=ADDS)
+    @mcp.tool(annotations=ADDS_ONCE)
     def kb_create(
         path: str, content: str, reason: str, client: str | None = None
     ) -> dict[str, Any]:
@@ -149,7 +157,7 @@ def build_mcp(service: KbTools, *, auth: AuthProvider | None = None) -> FastMCP:
         it in. Never put keys, passwords or customer material in a note."""
         return _tool_errors(lambda: service.note(title, content, suggested_target, client))
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=REMOVES)
     def kb_delete(path: str, reason: str, client: str | None = None) -> dict[str, Any]:
         """Delete a note from the notes folder (only notes: pages are never deleted). The note is
         kept in the owner's trash, so a mistaken delete can be undone."""

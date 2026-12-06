@@ -340,6 +340,8 @@ All results are compact JSON; sizes are bounded so a call costs hundreds of toke
 - Never `git add`, `commit` or `push`. Uncommitted changes show in `git status`; the owner reviews and
   commits (with Claude Code: "commit remote writes") or reverts with git.
 - Write tools carry no `readOnlyHint`, so Claude and ChatGPT ask the user to confirm each call.
+  `kb_create` and `kb_delete` carry `idempotentHint` (a repeat is refused or finds nothing);
+  `kb_note` (each call adds a note) and `kb_edit` (`new_text` may contain `old_text`) do not.
 
 As built (K4, 2026-12-06; `llm_kb.write`), the builder's calls:
 - `kb_edit` takes an optional `expected_sha256` (the `sha256` of the client's `kb_read`): a page
