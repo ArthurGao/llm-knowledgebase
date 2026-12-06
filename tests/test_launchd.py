@@ -157,3 +157,47 @@ def test_tunnel_refuses_an_empty_command(dirs: dict[str, Path]) -> None:
         install_tunnel(
             [], agents_dir=dirs["agents_dir"], log_dir=dirs["log_dir"], run=FakeLaunchctl()
         )
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    slept: list[float] = []
+    monkeypatch.setattr("llm_kb.launchd._sleep", slept.append)
+    return slept
+
+
+def test_install_waits_for_the_old_agent_to_stop(
+    dirs: dict[str, Path], no_sleep: list[float]
+) -> None:
+    # bootout returns before the old serve has exited (it shuts down gracefully for up to 10 s);
+    # launchd refuses the bootstrap with EIO until then (seen live 2026-12-06)
+    run = FakeLaunchctl(loaded=True)
+    refusals = iter([True, True, False])
+    plain = run.__call__
+
+    def slow_exit(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[1] == "bootstrap" and next(refusals):
+            run.calls.append(args)
+            return subprocess.CompletedProcess(
+                args, 5, "", "Bootstrap failed: 5: Input/output error"
+            )
+        return plain(args)
+
+    install(exe=EXE, run=slow_exit, **dirs)
+    assert [c[1] for c in run.calls] == ["bootout", "bootstrap", "bootstrap", "bootstrap"]
+    assert run.loaded
+    assert len(no_sleep) == 2
+
+
+def test_install_gives_up_after_the_shutdown_window(
+    dirs: dict[str, Path], no_sleep: list[float]
+) -> None:
+    def failing(args: list[str]) -> subprocess.CompletedProcess[str]:
+        code = 5 if args[1] == "bootstrap" else 0
+        return subprocess.CompletedProcess(args, code, "", "Input/output error")
+
+    from llm_kb.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="Input/output error"):
+        install(exe=EXE, run=failing, **dirs)
+    assert 10 <= sum(no_sleep) <= 20  # covers serve's 10 s graceful shutdown, then stops

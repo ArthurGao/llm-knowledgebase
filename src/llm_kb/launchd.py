@@ -5,6 +5,7 @@ for the tunnel that points a public HTTPS name at it (`remote.tunnel`: ngrok, cl
 import os
 import plistlib
 import shutil
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,6 +21,8 @@ LABEL = "io.github.llm-kb.serve"
 TUNNEL_LABEL = "io.github.llm-kb.tunnel"
 AGENTS_DIR = Path.home() / "Library/LaunchAgents"
 LOG_DIR = Path.home() / "Library/Logs/llm-kb"
+_sleep = time.sleep  # tests replace it
+BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_S = 25, 0.5  # 12 s: past serve's 10 s graceful shutdown
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"  # launchd starts with a bare PATH (git)
 
 
@@ -48,8 +51,14 @@ def _bootstrap(
     path = agents_dir / f"{label}.plist"
     path.write_bytes(plistlib.dumps(plist))
     run(["launchctl", "bootout", f"{_domain()}/{label}"])  # "not loaded" on a first install
-    done = run(["launchctl", "bootstrap", _domain(), str(path)])
-    if done.returncode != 0:
+    # bootout returns before the old process has exited (serve drains for up to 10 s) and launchd
+    # refuses the bootstrap with "5: Input/output error" until it has, so retry for a while
+    for _ in range(BOOTSTRAP_TRIES):
+        done = run(["launchctl", "bootstrap", _domain(), str(path)])
+        if done.returncode == 0:
+            break
+        _sleep(BOOTSTRAP_WAIT_S)
+    else:
         raise ConfigError(f"launchctl bootstrap {path} failed: {done.stderr.strip()}")
     return path
 

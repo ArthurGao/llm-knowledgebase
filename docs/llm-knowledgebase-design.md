@@ -409,8 +409,8 @@ verification needs a Business+ account and is recorded as not done.
 As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
 - **Tunnel: ngrok, not cloudflared, on the owner's Mac (owner, 2026-12-06).** The owner's
   Cloudflare account has no custom domain, and a named tunnel needs one; ngrok is installed and a
-  free account gets one static `*.ngrok-free.app` domain. The tunnel is a command in machine
-  config, not code: `[remote] tunnel = ["ngrok", "http", "--url=<domain>", "8771"]` (or
+  free account gets one static domain (`*.ngrok-free.app` or `*.ngrok-free.dev`). The tunnel is a command in machine
+  config, not code: `[remote] tunnel = ["ngrok", "http", "--log=stdout", "--url=<domain>", "8771"]` (or
   `["cloudflared", "tunnel", "run", "<name>"]`); `llm-kb service install` (and `kb-host.sh up`)
   adds a second launchd agent, `io.github.llm-kb.tunnel`, that keeps it running (`KeepAlive`
   always, log `tunnel.log`), resolving a bare command name at install time.
@@ -435,6 +435,16 @@ As built (K5, 2026-12-06; `llm_kb.remote`), the builder's and the owner's calls:
   `/status` 404; 7 tools; `kb_search` hybrid in 1.7 s with no machine, accounts or inbox hit;
   `kb_list global/` without denied pages; `kb_read` of machine, accounts and a case variant
   refused; a remote `kb_edit` of a machine page refused. The temporary URL was closed after.
+  Rerun the same day through the static domain (`*.ngrok-free.dev`, the tunnel agent under
+  launchd): the same 10 checks pass, `kb_search` hybrid in 1.6 s.
+- Installing over a running serve failed every time with `bootstrap ... 5: Input/output error`:
+  `launchctl bootout` returns before the old process has drained (up to 10 s), so the install now
+  retries the bootstrap every 0.5 s for up to 12.5 s (seen live; 1.9 s on the rerun).
+- First start of ngrok under launchd hung in `_dyld_start` (no log line, nothing listening) until
+  the owner approved ngrok as a background item in macOS (Login Items & Extensions); run by hand
+  from a terminal it worked. `kb-host.sh status` showing the tunnel agent "running" is therefore
+  not proof: check `https://<domain>/health` answers 200. The tunnel command takes `--log=stdout`
+  so `tunnel.log` holds ngrok's log.
 
 Client setup (documented in the repo README)
 - Claude Code: `claude mcp add --scope user kb -- llm-kb mcp --stdio` (done by `llm-kb mode search`).
