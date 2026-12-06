@@ -98,6 +98,14 @@ class ProjectSettings(_Strict):
         return [p.expanduser().resolve() for p in paths]
 
 
+class HookSettings(_Strict):
+    """The optional auto-retrieval hook (§12, K7): off unless the owner turns it on."""
+
+    enabled: bool = False
+    threshold: float = 0.63  # vector similarity; measured 2026-12-06 (design §12)
+    k: int = 3
+
+
 class MachineConfig(_Strict):
     kb_root: Path
     index_dir: Path
@@ -106,6 +114,7 @@ class MachineConfig(_Strict):
     remote: RemoteSettings = RemoteSettings()
     search: SearchSettings = SearchSettings()
     embedding: EmbeddingSettings = EmbeddingSettings()
+    hook: HookSettings = HookSettings()
 
 
 def _read_toml(path: Path) -> dict[str, Any]:

@@ -23,6 +23,7 @@ from llm_kb.config import (
     machine_config_path,
 )
 from llm_kb.errors import IndexBusy, LlmKbError, PathRefused, ServeUnavailable
+from llm_kb.hook import main as hook_main
 from llm_kb.index import Index, index_lock
 from llm_kb.launchd import (
     AGENTS_DIR,
@@ -33,7 +34,7 @@ from llm_kb.launchd import (
     uninstall,
     uninstall_tunnel,
 )
-from llm_kb.mode import DESKTOP_CONFIG, default_exe, run_command, set_mode
+from llm_kb.mode import CLAUDE_SETTINGS, DESKTOP_CONFIG, default_exe, run_command, set_mode
 from llm_kb.read import read_lines
 from llm_kb.remote import remote_token
 from llm_kb.serve import fetch_status, run_serve
@@ -105,6 +106,9 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("--out", type=Path, help="also write the report to this file")
     sub.add_parser("writes", help="tool writes not yet committed, for review (§9)")
     sub.add_parser(
+        "hook", help="Claude Code UserPromptSubmit hook: KB passages for the prompt (§12; stdin)"
+    )
+    sub.add_parser(
         "remote-token", help="print the remote listener's bearer (for the connector's auth header)"
     )
     snap = sub.add_parser("snapshot", help="move an index between machines (design §7.7)")
@@ -116,6 +120,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.cmd == "hook":  # `llm_kb.entry` normally gets here first, without this module
+        return hook_main(args.config)
     try:
         cfg = load_machine_config(args.config)
         if args.cmd == "serve":
@@ -131,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
                 exe=exe,
                 desktop_config=DESKTOP_CONFIG,
                 run=mode_runner,
+                claude_settings=CLAUDE_SETTINGS,
+                hook=cfg.hook.enabled,
             )
             print("\n".join([*lines, f"mode {args.mode}"]))
             return 0

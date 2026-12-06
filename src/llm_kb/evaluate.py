@@ -22,7 +22,7 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, get_args
 
 from lite_eval.contracts import Case, Output, Span, Trace, Usage
 from lite_eval.datasets.local import load_dataset
@@ -32,9 +32,10 @@ from lite_eval.store import load_run
 from lite_eval.suite import load_suite
 
 from llm_kb import __version__
-from llm_kb.config import KbConfig, ProjectSettings
+from llm_kb.config import HookSettings, KbConfig, ProjectSettings
 from llm_kb.enumerate import is_kb_file, list_kb_files
 from llm_kb.errors import ConfigError
+from llm_kb.hook import top_similarity
 from llm_kb.index import query_terms
 from llm_kb.search import Searcher
 from llm_kb.service import KbService
@@ -221,7 +222,21 @@ class KbTarget:
         ]
         top = result["hits"][0]["score"] if result["hits"] else None
         tokens = search_tokens(self.service, result, self.count)
-        return hits, {"level": result["level"], "top_score": top, "tokens": tokens}
+        # the hook (§12): what fires it, and the best similarity of an injected hit with the answer
+        injected = result["hits"][:HOOK_K]
+        evidence = normalise(q.evidence)
+        answer = [
+            h["similarity"]
+            for h, x in zip(injected, hits, strict=False)
+            if h["path"] == q.file and evidence in normalise(x["text"])
+        ]
+        return hits, {
+            "level": result["level"],
+            "top_score": top,
+            "tokens": tokens,
+            "top_similarity": top_similarity(h["similarity"] for h in injected),
+            "answer_similarity": top_similarity(answer),
+        }
 
     def _lines(self, rel: str, start: int, end: int) -> str:
         """Lines `start`..`end` of a hit's file, as it is on disk (read once per file)."""
@@ -335,23 +350,24 @@ class Threshold:
 
 
 def thresholds(
-    positives: Sequence[tuple[float | None, bool]], negatives: Sequence[float | None]
+    positives: Sequence[tuple[float | None, float | None]], negatives: Sequence[float | None]
 ) -> list[Threshold]:
-    """For the auto-retrieval hook (§12): at each candidate top-score threshold, what injecting the
-    hits would bring. `positives`: (top score, answer among the hits) per KB question;
-    `negatives`: top score per prompt the KB cannot answer. None: no hits, so nothing to inject at
-    any threshold."""
+    """For the auto-retrieval hook (§12), which injects the hits whose similarity reaches the
+    threshold (`llm_kb.hook.select`): at each candidate threshold, what that would bring.
+    `positives`: per KB question, (best similarity of its hits, best similarity of a hit holding
+    the answer); `negatives`: best similarity per prompt the KB cannot answer. None: no such
+    hit, so it never fires (or is never answered)."""
 
     def fires(score: float | None, t: float) -> bool:
         return score is not None and score >= t
 
-    scores = [s for s, _ in positives] + list(negatives)
+    scores = [s for pair in positives for s in pair] + list(negatives)
     candidates = sorted({s for s in scores if s is not None}, reverse=True)
     n_pos, n_neg = max(len(positives), 1), max(len(negatives), 1)
     return [
         Threshold(
             threshold=t,
-            answered=sum(1 for s, ok in positives if fires(s, t) and ok) / n_pos,
+            answered=sum(1 for _, a in positives if fires(a, t)) / n_pos,
             fired=sum(1 for s, _ in positives if fires(s, t)) / n_pos,
             false_fires=sum(1 for s in negatives if fires(s, t)) / n_neg,
         )
@@ -359,22 +375,23 @@ def thresholds(
     ]
 
 
-HOOK_K = 3  # hits the auto-retrieval hook would inject
+HOOK_K = HookSettings().k  # hits the auto-retrieval hook asks for
+
+
+def _float(value: object) -> float | None:
+    return value if isinstance(value, float) else None  # spans come back as JSON
 
 
 def _hook_rows(result: RunResult, searcher: Searcher, negatives: Sequence[str]) -> list[Threshold]:
     """The hook's trade-off on one search mode's run: its KB questions against `negatives`."""
-    answered = {s.case_id: bool(s.passed) for s in result.scores if s.scorer == f"hit@{HOOK_K}"}
-    outputs = load_run(result.directory).outputs
-    top = {o.case_id: o.trace.spans[0].attrs.get("top_score") for o in outputs}
+    spans = [o.trace.spans[0].attrs for o in load_run(result.directory).outputs]
     positives = [
-        (score if isinstance(score, float) else None, answered.get(cid, False))
-        for cid, score in top.items()
+        (_float(a.get("top_similarity")), _float(a.get("answer_similarity"))) for a in spans
     ]
     neg_scores: list[float | None] = []
     for prompt in negatives:
-        hits = searcher.search(prompt).hits
-        neg_scores.append(hits[0].score if hits else None)
+        hits = searcher.search(prompt, k=HOOK_K).hits
+        neg_scores.append(top_similarity(h.similarity for h in hits))
     return thresholds(positives, neg_scores)
 
 
@@ -388,16 +405,17 @@ def report(results: Sequence[RunResult], service: KbService, negatives: Sequence
         "lines (search) or its file (files mode) hold the evidence quote; tokens are counted with "
         "one fixed tokenizer (module docstring of llm_kb.evaluate).",
     ]
-    searched = [r for r in results if r.record.target.config["mode"] != "files"]
-    if searched and negatives:
-        last = searched[-1]
-        mode = str(last.record.target.config["mode"])
-        searcher = service.searcher_for(cast(Literal["grep", "bm25", "hybrid"], mode))
+    hybrid = [r for r in results if r.record.target.config["mode"] == "hybrid"]
+    if negatives and not hybrid:
+        out += ["", "(The hook threshold needs a hybrid run: its signal is the vector similarity.)"]
+    if hybrid and negatives:
+        last = hybrid[-1]
+        searcher = service.searcher_for("hybrid")
         out += [
             "",
-            f"## Hook threshold ({mode})",
+            "## Hook threshold (hybrid, vector similarity)",
             "",
-            f"Inject the top {HOOK_K} hits when the top score is at least the threshold. "
+            f"Inject the top {HOOK_K} hits whose vector similarity is at least the threshold. "
             "answered: KB questions whose answer is injected; fired: KB questions that inject "
             "anything; false fires: other prompts that inject anything.",
             "",

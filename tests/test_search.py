@@ -271,3 +271,11 @@ def test_boost_weights_scores_instead_of_jumping_the_queue() -> None:
         "projects/lite-rag/eval-results.md",  # 0.0229 x 1.2 = 0.0275
         "global/llm-evals/providers/ollama.md",
     ]
+
+
+def test_hybrid_hits_carry_the_vector_similarity(env: Env) -> None:
+    # the hook's signal (§12, K7): RRF scores do not separate KB questions from other prompts
+    result = env.search("listener 8770")
+    assert result.level == "hybrid"
+    sims = [h.similarity for h in result.hits]
+    assert sims and all(isinstance(s, float) and -1.0 <= s <= 1.0 for s in sims)

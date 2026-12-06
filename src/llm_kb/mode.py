@@ -7,15 +7,19 @@ import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import tomlkit
 
 from llm_kb.errors import ConfigError
+from llm_kb.hook import CLAUDE_HOOK_TIMEOUT_S
 
 NAME = "kb"
 STDIO_ARGS = ["mcp", "--stdio"]
+HOOK_ARGS = ["hook"]
 DESKTOP_CONFIG = Path.home() / "Library/Application Support/Claude/claude_desktop_config.json"
+CLAUDE_SETTINGS = Path.home() / ".claude/settings.json"
+HOOK_EVENT = "UserPromptSubmit"
 INSTALL_HINT = "install with `uv tool install --editable <repo>` first"
 
 
@@ -57,16 +61,61 @@ def _desktop(path: Path, entry: dict[str, object] | None) -> str:
     servers = data.setdefault("mcpServers", {})
     if servers.get(NAME) == entry or (entry is None and NAME not in servers):
         return "claude desktop: unchanged"
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    shutil.copy2(path, path.with_name(f"{path.name}.bak-{stamp}"))
     if entry is None:
         del servers[NAME]
         if not servers:
             del data["mcpServers"]
     else:
         servers[NAME] = entry
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _save_json(path, data)
     return "claude desktop: " + ("removed" if entry is None else "registered") + " (restart it)"
+
+
+def _save_json(path: Path, data: dict[str, Any]) -> None:
+    """Write a client's config, keeping a timestamped copy of what was there."""
+    if path.is_file():
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        shutil.copy2(path, path.with_name(f"{path.name}.bak-{stamp}"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _is_our_hook(entry: object) -> bool:
+    command = entry.get("command") if isinstance(entry, dict) else None
+    parts = command.split() if isinstance(command, str) else []
+    return (
+        len(parts) == 1 + len(HOOK_ARGS)
+        and Path(parts[0]).name == "llm-kb"
+        and (parts[1:] == HOOK_ARGS)
+    )
+
+
+def _claude_hook(path: Path, command: str | None) -> str:
+    """Add (or with None remove) the auto-retrieval hook in Claude Code's user settings, leaving
+    every other setting and hook as it was."""
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    before = json.dumps(data, sort_keys=True)
+    hooks = dict(data.get("hooks", {}))
+    groups = [
+        {**g, "hooks": [h for h in g.get("hooks", []) if not _is_our_hook(h)]}
+        for g in hooks.get(HOOK_EVENT, [])
+    ]
+    groups = [g for g in groups if g["hooks"]]
+    if command is not None:
+        hook = {"type": "command", "command": command, "timeout": CLAUDE_HOOK_TIMEOUT_S}
+        groups.append({"hooks": [hook]})
+    if groups:
+        hooks[HOOK_EVENT] = groups
+    else:
+        hooks.pop(HOOK_EVENT, None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    if json.dumps(data, sort_keys=True) == before:
+        return "claude hook: unchanged"
+    _save_json(path, data)
+    return "claude hook: " + ("enabled" if command else "removed")
 
 
 def _write_mode(cfg_path: Path, mode: str) -> None:
@@ -86,8 +135,11 @@ def set_mode(
     exe: str,
     desktop_config: Path,
     run: Runner,
+    claude_settings: Path | None = None,
+    hook: bool = False,
 ) -> list[str]:
-    """One line per client saying what changed."""
+    """One line per client saying what changed. With `claude_settings`, the auto-retrieval hook
+    (§12) is registered there in search mode when `hook` is set, and removed otherwise."""
     command = [exe, *STDIO_ARGS]
     search = mode == "search"
     lines = [
@@ -105,5 +157,9 @@ def set_mode(
         ),
         _desktop(desktop_config, {"command": exe, "args": STDIO_ARGS} if search else None),
     ]
+    if claude_settings is not None:
+        lines.append(
+            _claude_hook(claude_settings, " ".join([exe, *HOOK_ARGS]) if search and hook else None)
+        )
     _write_mode(cfg_path, mode)
     return lines

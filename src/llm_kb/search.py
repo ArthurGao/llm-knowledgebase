@@ -167,6 +167,7 @@ class Searcher:
             score=hit.score,
             fresh=True,
             source="index",
+            similarity=hit.scores.get("vector"),
         )
 
 

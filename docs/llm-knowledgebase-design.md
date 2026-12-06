@@ -506,6 +506,31 @@ Client setup (documented in the repo README)
 - Auto-retrieval hook (Claude Code only, optional, off by default): on each prompt, run `llm-kb search`
   and inject the top hits only above a score threshold set from the evaluation (§14).
 
+As built (K7, 2026-12-06; `llm_kb.hook`), the builder's calls:
+- **The signal is the vector similarity, not the hybrid score.** K3 found the fused RRF scores
+  (0.016–0.033) do not separate KB questions from other prompts. Each hybrid hit now carries
+  `similarity` (lite-rag's vector-path cosine; None for bm25 and grep hits) in `kb_search`'s result.
+- **One rule, measured as it runs.** The hook asks for `k` hits and injects those whose similarity
+  reaches `threshold` (`hook.select`). `llm-kb eval` tables exactly that on a hybrid run: a question
+  fires when its best similarity reaches the threshold and is answered when a hit holding the
+  answer does. On the owner's KB (35 questions, 15 prompts the KB cannot answer; bge-m3, k = 3) the
+  highest unrelated prompt scored 0.602; default `threshold = 0.63`: 0 false fires, 40% of KB
+  questions fire, 29% get their answer injected — as many as at 0.606, so the margin costs nothing.
+- `[hook] enabled / threshold / k` in machine config. `llm-kb mode search` with `enabled = true`
+  adds one `UserPromptSubmit` command hook (`<exe> hook`, timeout 5 s) to `~/.claude/settings.json`,
+  next to the user's own hooks, after a backup; `enabled = false` or `mode files` removes only ours.
+- `llm-kb hook` reads the event on stdin and prints `hookSpecificOutput.additionalContext` with
+  path:lines, heading and snippet of each selected hit. Slash commands and prompts under 12
+  characters return before the config is read. It never blocks a prompt: any failure (serve down or
+  still warming up after a restart, a 1 s token check plus 2 s search budget exceeded, bad input)
+  exits 0 with no output.
+- **Kept light, since it runs on every prompt.** The console script is `llm_kb.entry`, which sends
+  `llm-kb [--config F] hook` to `llm_kb.hook` without importing the CLI, FastMCP or the index, and
+  the hook asks serve's plain `POST /search` (the same `service.search` as `kb_search`, behind the
+  same token) instead of opening an MCP session. Measured: 0.8 s → 0.22 s per searched prompt,
+  0.15 s for one that is not searched.
+- Off on the owner's machine until the owner turns it on (§12: optional, off by default).
+
 ## 13. Frontend
 
 None in v1. Browsing and editing Markdown is better served by tools people already have (GitHub's web
@@ -583,6 +608,14 @@ Each stage closes with tests green, /simplify and a Codex review, as in the othe
 | K5 | Remote listener, bearer auth, visibility enforcement, `kb-host.sh` (remote listener + tunnel at login), cloudflared recipe | Claude web and phone search and write through the tunnel; denied areas unreachable remotely (tests + a live check) |
 | K6 | OAuth (FastMCP proxy, GitHub, allowlist), metadata tests; off by default | tests green; one live Claude connector login |
 | K7 | Optional auto-retrieval hook; generic-user docs; first release wheel | install from the wheel on a clean user path works |
+
+K7 done 2026-12-06: the hook above; README rewritten for a new user (install, both config files,
+service, modes, hook, hosted clients, commands); release 0.1.0. `deploy/release/check-wheel.sh
+<wheel>` is the done-when check: it installs the wheel as a uv tool into an empty HOME (own tool
+dir, port 18770), indexes a two-page KB, starts serve, searches through it (hybrid with Ollama up,
+top hit the right page and line), runs the hook against it (it must inject that page) and lists the
+tools over MCP stdio; it touches no launchd agent,
+client registration or file of the user's. Passed on the 0.1.0 wheel.
 
 ## 17. Left to the builder
 - Debounce intervals, reconcile period, snippet and read caps.

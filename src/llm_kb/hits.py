@@ -35,6 +35,7 @@ class SearchHit:
     score: float
     fresh: bool
     source: Literal["index", "grep"]
+    similarity: float | None = None  # the vector path's cosine (hybrid only): the hook's signal
 
 
 @dataclass(frozen=True)

@@ -146,6 +146,7 @@ def test_evaluate_measures_every_mode_on_the_synthetic_kb(
     spans = {o.case_id: o.trace.spans[0] for o in load_run(by_mode["bm25"].directory).outputs}
     assert spans["port"].attrs["level"] == "bm25"
     assert isinstance(spans["port"].attrs["top_score"], float)
+    assert spans["port"].attrs["top_similarity"] is None  # bm25: no vector path
     rendered = table(results)
     assert rendered.splitlines()[0].startswith("| mode | hit@1 | hit@3 | hit@5 |")
     assert "| files |" in rendered and "| bm25 |" in rendered
@@ -157,7 +158,8 @@ def test_evaluate_refuses_an_unknown_mode(service: KbService, tmp_path: Path) ->
 
 
 def test_thresholds_trade_answered_questions_against_false_fires() -> None:
-    positives = [(0.9, True), (0.5, True), (0.4, False)]  # (top score, answer in the hits)
+    # (best similarity, best similarity of a hit with the answer)
+    positives = [(0.9, 0.9), (0.5, 0.5), (0.4, None)]
     rows = {t.threshold: t for t in thresholds(positives, [0.45, 0.1])}
     assert rows[0.5] == Threshold(threshold=0.5, answered=2 / 3, fired=2 / 3, false_fires=0.0)
     assert rows[0.45] == Threshold(threshold=0.45, answered=2 / 3, fired=2 / 3, false_fires=0.5)
@@ -169,13 +171,14 @@ def test_report_adds_the_hook_thresholds_of_the_last_search_mode(
 ) -> None:
     questions = load_golden(GOLDEN, service.root, service.kb_cfg)
     results = evaluate(
-        service, questions, modes=["files", "bm25"], runs=tmp_path / "runs", count=words
+        service, questions, modes=["files", "hybrid", "bm25"], runs=tmp_path / "runs", count=words
     )
     negatives = (FIXTURES / "eval-negatives.txt").read_text().splitlines()
     text = report(results, service, negatives)
     assert text.startswith("| mode |")
     assert "3 questions, 2 prompts the KB cannot answer" in text
-    section = text.split("## Hook threshold (bm25)")[1]
+    # the hook's signal is the vector similarity (K7): only a hybrid run has it, even if not last
+    section = text.split("## Hook threshold (hybrid, vector similarity)")[1]
     rows = [r for r in section.splitlines() if r.startswith("| ") and "threshold" not in r]
     assert rows, section
     # every KB question's top score is a candidate: at the lowest, all three fire
@@ -183,7 +186,7 @@ def test_report_adds_the_hook_thresholds_of_the_last_search_mode(
 
 
 def test_a_search_without_hits_never_fires() -> None:
-    rows = thresholds([(0.5, True), (None, False)], [None, 0.2])
+    rows = thresholds([(0.5, 0.5), (None, None)], [None, 0.2])
     assert [t.threshold for t in rows] == [0.5, 0.2]
     assert rows[-1] == Threshold(threshold=0.2, answered=0.5, fired=0.5, false_fires=0.5)
 
@@ -205,3 +208,29 @@ def test_evaluate_refuses_to_replace_a_dataset_it_did_not_write(
             name="eval-golden",
         )
     assert (theirs / "dataset.yaml").is_file()
+
+
+def test_report_says_the_hook_needs_a_hybrid_run(service: KbService, tmp_path: Path) -> None:
+    questions = load_golden(GOLDEN, service.root, service.kb_cfg)
+    results = evaluate(service, questions, modes=["bm25"], runs=tmp_path / "runs", count=words)
+    text = report(results, service, ["what is the capital of France"])
+    assert "## Hook threshold" not in text
+    assert "hook threshold needs a hybrid run" in text
+
+
+def test_an_answer_below_the_threshold_is_not_injected() -> None:
+    # the hook injects only the hits at or above the threshold (llm_kb.hook.select): a question
+    # whose answer is a weaker hit than its best one fires without being answered
+    rows = {t.threshold: t for t in thresholds([(0.7, 0.5)], [])}
+    assert rows[0.7] == Threshold(threshold=0.7, answered=0.0, fired=1.0, false_fires=0.0)
+    assert rows[0.5] == Threshold(threshold=0.5, answered=1.0, fired=1.0, false_fires=0.0)
+
+
+def test_hybrid_spans_carry_the_hooks_similarities(service: KbService, tmp_path: Path) -> None:
+    questions = load_golden(GOLDEN, service.root, service.kb_cfg)
+    [result] = evaluate(service, questions, modes=["hybrid"], runs=tmp_path / "runs", count=words)
+    spans = {o.case_id: o.trace.spans[0].attrs for o in load_run(result.directory).outputs}
+    port = spans["port"]
+    assert isinstance(port["top_similarity"], float)
+    assert isinstance(port["answer_similarity"], float)
+    assert port["answer_similarity"] <= port["top_similarity"]

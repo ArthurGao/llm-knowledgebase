@@ -112,6 +112,7 @@ async def test_kb_search_result_shape(service: KbService) -> None:
         "score",
         "fresh",
         "source",
+        "similarity",  # the vector cosine, the auto-retrieval hook's signal (K7)
     }
     assert data["hits"][0]["path"] == "global/machine/ports.md"
 

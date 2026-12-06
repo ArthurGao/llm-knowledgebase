@@ -122,3 +122,71 @@ def test_default_exe_refuses_missing_and_venv() -> None:
     with pytest.raises(ConfigError, match="uv tool install --editable"):
         default_exe(lambda name: "/code/llm-knowledgebase/.venv/bin/llm-kb")
     assert default_exe(lambda name: EXE) == EXE
+
+
+OTHER_HOOK = {"hooks": [{"type": "command", "command": "~/bin/my-own-hook"}]}
+
+
+def _settings(tmp_path: Path) -> Path:
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"model": "x", "hooks": {"UserPromptSubmit": [OTHER_HOOK]}}))
+    return path
+
+
+def _ours(path: Path) -> list[dict[str, object]]:
+    groups = json.loads(path.read_text()).get("hooks", {}).get("UserPromptSubmit", [])
+    return [h for g in groups for h in g["hooks"] if h["command"] == f"{EXE} hook"]
+
+
+def test_mode_search_with_the_hook_registers_it_beside_other_hooks(
+    files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    cfg, desktop = files
+    settings = _settings(tmp_path)
+    for _ in range(2):  # idempotent
+        lines = set_mode(
+            "search",
+            cfg_path=cfg,
+            exe=EXE,
+            desktop_config=desktop,
+            run=FakeRunner(),
+            claude_settings=settings,
+            hook=True,
+        )
+    assert _ours(settings) == [{"type": "command", "command": f"{EXE} hook", "timeout": 5}]
+    data = json.loads(settings.read_text())
+    assert OTHER_HOOK in data["hooks"]["UserPromptSubmit"] and data["model"] == "x"
+    assert any(line.startswith("claude hook:") for line in lines)
+    assert list(settings.parent.glob("settings.json.bak-*"))  # backed up before the first write
+
+
+def test_mode_files_or_a_disabled_hook_removes_only_ours(
+    files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    cfg, desktop = files
+    settings = _settings(tmp_path)
+    kw = {"cfg_path": cfg, "exe": EXE, "desktop_config": desktop, "claude_settings": settings}
+    set_mode("search", run=FakeRunner(), hook=True, **kw)  # type: ignore[arg-type]
+    set_mode("search", run=FakeRunner(), hook=False, **kw)  # type: ignore[arg-type]
+    assert _ours(settings) == []
+    set_mode("search", run=FakeRunner(), hook=True, **kw)  # type: ignore[arg-type]
+    set_mode("files", run=FakeRunner(), hook=True, **kw)  # type: ignore[arg-type]
+    assert _ours(settings) == []
+    assert json.loads(settings.read_text())["hooks"]["UserPromptSubmit"] == [OTHER_HOOK]
+
+
+def test_mode_never_creates_claude_settings_without_the_hook(
+    files: tuple[Path, Path], tmp_path: Path
+) -> None:
+    cfg, desktop = files
+    missing = tmp_path / "no-settings.json"
+    set_mode(
+        "search",
+        cfg_path=cfg,
+        exe=EXE,
+        desktop_config=desktop,
+        run=FakeRunner(),
+        claude_settings=missing,
+        hook=False,
+    )
+    assert not missing.exists()

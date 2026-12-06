@@ -71,6 +71,7 @@ def test_cli_search_json_shape(
         "score",
         "fresh",
         "source",
+        "similarity",  # the vector cosine, the auto-retrieval hook's signal (K7)
     }
 
 

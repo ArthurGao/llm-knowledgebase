@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -173,3 +174,17 @@ def test_mcp_and_status_require_the_token(service: KbService) -> None:
         answer = httpx.get(f"{url}/auth", params={"nonce": nonce}).json()
         assert answer == {"proof": proof(TOKEN, nonce)}
         assert httpx.get(f"{url}/auth", params={"nonce": "x"}).status_code == 400
+
+
+def test_search_route_is_kb_search_without_a_session(service: KbService) -> None:
+    # the per-prompt hook's way in (§12): the same result as kb_search, behind the same token
+    with running(build_app(service, token=TOKEN)) as url:
+        body = {"query": "listener 8770", "k": 2, "cwd": "/nowhere"}
+        got = httpx.post(f"{url}/search", json=body, headers=AUTH)
+        assert got.status_code == 200
+        direct = service.search("listener 8770", k=2, cwd="/nowhere")
+        assert got.json() == json.loads(json.dumps(direct))
+        assert got.json()["hits"][0]["path"] == "global/ports.md"
+        assert httpx.post(f"{url}/search", json=body).status_code == 401
+        empty = httpx.post(f"{url}/search", json={"query": " "}, headers=AUTH)
+        assert empty.status_code == 400 and "empty" in empty.json()["error"]

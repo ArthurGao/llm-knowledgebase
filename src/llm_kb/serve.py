@@ -15,7 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from llm_kb.auth import NONCE, bearer_ok, ensure_token, local_url, proof, verified_token
 from llm_kb.config import MachineConfig
-from llm_kb.errors import ConfigError, IndexBusy, ServeUnavailable
+from llm_kb.errors import ConfigError, IndexBusy, LlmKbError, ServeUnavailable
 from llm_kb.index import Index
 from llm_kb.mcp_tools import build_mcp
 from llm_kb.remote import remote_servers
@@ -73,6 +73,17 @@ def build_app(service: KbService, *, token: str) -> Guard:
         if not NONCE.fullmatch(nonce):
             return JSONResponse({"error": "nonce: 32-128 hex characters"}, status_code=400)
         return JSONResponse({"proof": proof(token, nonce)})
+
+    @mcp.custom_route("/search", methods=["POST"])
+    async def search(request: Request) -> JSONResponse:
+        """`kb_search` without an MCP session, for the per-prompt hook (`llm_kb.hook`, §12)."""
+        try:
+            body = await request.json()
+            args = {k: body[k] for k in ("query", "k", "cwd") if k in body}
+            result = await anyio.to_thread.run_sync(lambda: service.search(**args))
+        except (ValueError, TypeError, LlmKbError) as exc:
+            return JSONResponse({"error": str(exc) or type(exc).__name__}, status_code=400)
+        return JSONResponse(result)
 
     @mcp.custom_route("/status", methods=["GET"])
     async def status(request: Request) -> JSONResponse:
